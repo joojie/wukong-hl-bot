@@ -90,8 +90,6 @@ Following the HL evaluation discipline:
 
 ---
 
----
-
 ## Part 2 — Timestamped Field Update (`2026-12-30 15:24 PST`)
 
 We already hit the *"Tesla-killer FSD"* wall of **pure light/pixel path navigation**: steering solely from live first-person lighting and 3-lane RGB brightness breaks down fast on real 3D terrain (shadows, glare, blind corners, and look-alike open ground).
