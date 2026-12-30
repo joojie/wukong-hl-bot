@@ -90,6 +90,16 @@ Following the HL evaluation discipline:
 
 ---
 
+---
+
+## Part 2 — Timestamped Field Update (`2026-12-30 15:24 PST`)
+
+We already hit the *"Tesla-killer FSD"* wall of **pure light/pixel path navigation**: steering solely from live first-person lighting and 3-lane RGB brightness breaks down fast on real 3D terrain (shadows, glare, blind corners, and look-alike open ground).
+
+Our current workaround in progress is **macro navigation via the in-game map (Journeyer's Chart)** — periodically opening the map (`Tab`), centering, running an **8-ray scan** for open warm-colored trail directions, turning onto the heading, and closing with Right-Click (`Return`) while keeping the local 3-lane steerer and stuck detector running between checks.
+
+---
+
 ## References & Credits
 
 - **Heuristic Learning paradigm:** Jiayi Weng (`@Trinkle23897`) — [*Beating Neural Nets with Code*](https://trinkle23897.github.io/beating-neural-nets/)
