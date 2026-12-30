@@ -1,0 +1,12 @@
+[package]
+name = "wukong-bot"
+version = "0.1.0"
+edition = "2024"
+description = "Minimal, zero-dependency heuristic bot for Black Myth: Wukong"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

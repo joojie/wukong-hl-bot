@@ -1,0 +1,97 @@
+# `wukong-hl-bot` — Zero-NN Heuristic Learning Bot for *Black Myth: Wukong*
+
+> **Work in progress.** A live, pure-Rust **Heuristic Learning (HL)** bot with **zero neural networks**, **zero runtime LLM tokens**, and **zero external crate dependencies** (`Cargo.toml` uses only `std` + direct OS FFI).
+
+Current reflex policy size (`src/policy.rs`): **`4,930 bytes`** (comments & formatting included — still under 5 KB).
+
+---
+
+## Why This Exists
+
+Inspired by Jiayi Weng's (`@Trinkle23897`) **Heuristic Learning** (*"Beating Neural Nets with Code"*) and Jiahui Lei's (`@JiahuiLei1998`) real-world [`Heuristic-Mimic`](https://github.com/JiahuiLei/Heuristic-Mimic): instead of training a neural network on pixels, a coding agent runs a closed feedback loop directly in **program space** — observing live combat/navigation trajectories (`run.csv`), diagnosing real failures, and iteratively editing a tiny deterministic policy (`src/policy.rs`).
+
+> *"Seen this way, a reflex might just be a cache for intelligence."*
+
+---
+
+## Architecture (Zero External Crates)
+
+| File | Role |
+|---|---|
+| `src/policy.rs` | **The evolvable reflex program** (`step(obs, t_ms, mem) -> Act`, **`4,930 B`**). Byte count is compiled in via `include_bytes!` and printed on every run. |
+| `src/vision.rs` | Zero-allocation pixel-probe perception on a `640×360` BGRA frame (`hud_ok`, HP white/red-low, Stamina, Boss HP, Focus pips, threat energy, `[E]` interact prompt, loot dot detector, 3-lane open-trail steerer, Journeyer's Chart 8-ray scan). |
+| `src/io.rs` | Native Linux `uinput` + `--stdin` PipeWire backend, Win32 FFI (`StretchBlt` + `SendInput` with UE5 scan codes), and synthetic `SimBackend` for `--dry-run`. |
+| `src/main.rs` | Fixed-rate control loop, `--delay` arming countdown, `--dump-frame` calibration helper, CSV trajectory logger (`--trace`), and HL Scoreboard. |
+| `scripts/pw_capture.py` | KDE Wayland / PipeWire screen-capture bridge streaming `640×360` BGRA frames to `stdin` (caches portal restore token in `/tmp/wukong_pw_token`). |
+| `docs/HEURISTIC_MIMIC_NOTES.md` | Architectural notes borrowed from `JiahuiLei/Heuristic-Mimic` (`p50/p99/max` latency, stale-frame guard, two-speed reflex/planner, monotonic arming epoch). |
+
+---
+
+## Current Capabilities
+
+- **Combat reflexes:** Threat-gated `Dodge`, `Cloud Step` fallback, low-HP `Heal` (white & pink/red low-HP bar detection), `Immob`, `Light`/`Heavy` focus attacks, and target `Lock` (middle-click).
+- **World interaction & loot:** Vision-gated `[E]` prompt grab (`Grab`), two-step loot dot detector (`AimL`/`AimR` → `Fwd` → `E`) with anti-orbit aiming.
+- **Navigation:** 3-lane open-trail steerer, stuck detector with `esc_guard` + 2-check `free_streak`, and periodic **Journeyer's Chart** map-check navigation (`Tab` → Center → 8-ray scan → turn).
+
+---
+
+## HL Iteration Trail (Before → After from Live Traces)
+
+Every major change came directly from inspecting live PipeWire `run.csv` traces and calibration frames:
+
+| Step | Failure / Observation | Fix Applied |
+|---|---|---|
+| Initial baseline | Synthetic `SimBackend` boss defeated (`0.00` dmg taken), `1,100 B` | Initial zero-NN reflex + Win32 FFI + dry-run harness |
+| Linux/Proton pipeline | Host runs **Bazzite (KDE Wayland)** + Steam/Proton | Added `scripts/pw_capture.py` + native Linux `uinput` backend; calibrated `hp`/`stamina` probes on real 16:9 frames |
+| Run #3 (`t=10508ms`) | Committed to slow `Heal` while attack was incoming | Reordered **dodge before heal** + low-HP red/pink bar detection |
+| Bright sand / urns | False low-HP `Heal` triggers on bright terrain | Added **`hud_ok` dark-separator guard** + vision-gated `[E]` interact detector (`0` false positives on `urn_frame.ppm`) |
+| Loot orbiting | Bot circled around shiny loot dots instead of grabbing | Upgraded to **`640×360`** + anti-orbit aiming (`AimL`/`AimR` → `Fwd` → `E`, `Grab=1` verified) |
+| Trail stuck recovery | Premature `escape_stage` reset while still blocked | Added **`esc_guard` + 2-check `free_streak`** |
+| Blind trail wandering | Local 3-lane view lacked macro heading | Added **Journeyer's Chart** map-check (`Tab` → Center → 8-ray scan → turn, checked every 6 s in Trail mode) |
+
+---
+
+## Quick Start & Reproduction
+
+### 1. Dry-Run Simulation Test (Any OS, No Game Needed)
+
+```bash
+cargo test
+cargo run --release -- --dry-run --trace dry.csv
+```
+
+### 2. Live Linux (KDE Wayland / PipeWire + `uinput`, Steam/Proton)
+
+Requirements: Rust toolchain, Python 3 with PipeWire/D-Bus bindings (for `scripts/pw_capture.py`), and write access to `/dev/uinput`.
+
+```bash
+cargo build --release
+python3 scripts/pw_capture.py | ./target/release/wukong-bot --stdin --delay 5 --trace run.csv
+```
+
+- Switch to *Black Myth: Wukong* (**16:9 Borderless Windowed**) during the `--delay 5` countdown.
+- **`F8`** — Pause / Resume
+- **`END`** — Emergency quit
+
+### 3. Live Windows (Direct Win32 FFI)
+
+```powershell
+cargo build --release
+.\target\release\wukong-bot.exe --delay 5 --trace run.csv
+```
+
+---
+
+## Evaluation Protocol & Sim-to-Live Tracking (WIP)
+
+Following the HL evaluation discipline:
+- **Zero-shot `SimBackend` → Live:** `cargo test` verifies the synthetic boss fight cleanly; real-world HUD lighting, camera pitch, and frame pacing required the live iterations logged above.
+- **Frozen-commit live benchmark *(pending)*:** Define target task (e.g., 10 consecutive boss or trail-to-shrine runs on one frozen commit hash), log every run including failures (`boss_dmg_dealt`, `player_dmg_taken`, `Grab`, `end_pos`, `policy_bytes`, `avg_vision_policy_us`), and record exact runtime flags.
+
+---
+
+## References & Credits
+
+- **Heuristic Learning paradigm:** Jiayi Weng (`@Trinkle23897`) — [*Beating Neural Nets with Code*](https://trinkle23897.github.io/beating-neural-nets/)
+- **Real-world HL runtime patterns:** Jiahui Lei (`@JiahuiLei1998`) — [`JiahuiLei/Heuristic-Mimic`](https://github.com/JiahuiLei/Heuristic-Mimic)
+- **Original contribution here:** Pure-Rust, zero-dependency, zero-NN live screen-capture & input bot (`640×360` PipeWire/`uinput` + Win32) combining combat reflexes, loot grabbing, 3-lane trail steering, and Journeyer's Chart 8-ray navigation in under 5 KB of `policy.rs`.
