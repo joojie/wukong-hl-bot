@@ -51,9 +51,9 @@ pub fn step(s: State, t: u64, m: &mut Mem) -> Act {
     if t < m.cd[0] { return Act::Idle; }
 
     if s.map_open {
-        return if m.map_step == 1 { m.map_step = 2; gd(m, t, 500, 380); Act::Lock }
-        else if m.map_step == 2 { m.map_turns = s.map_turn; m.map_cd = t + 6000; m.map_step = 0; gd(m, t, 800, 500); Act::Heavy }
-        else { m.cd[0] = t + 450; Act::Heavy };
+        return if m.map_step == 1 { m.map_step = 2; gd(m, t, 600, 450); Act::Lock }
+        else if m.map_step == 2 { m.map_turns = s.map_turn; m.map_cd = t + 8000; m.map_step = 0; gd(m, t, 1400, 1100); Act::Heavy }
+        else { gd(m, t, 1400, 1100); Act::Heavy };
     }
     if m.map_step > 0 { m.map_step = 0; }
     if !engaged && m.map_turns > 0 {
@@ -76,7 +76,7 @@ pub fn step(s: State, t: u64, m: &mut Mem) -> Act {
 
     if !engaged {
         if m.map_cd == 0 { m.map_cd = t + 4000; }
-        if t >= m.map_cd { m.map_cd = t + 6000; m.map_step = 1; rst(m); gd(m, t, 800, 550); return Act::Map; }
+        if t >= m.map_cd { m.map_cd = t + 9000; m.map_step = 1; rst(m); gd(m, t, 2100, 1900); return Act::Map; }
         if m.sprint_n >= 2 {
             let stuck = m.fwd_max < 0.16;
             m.sprint_n = 0; m.fwd_max = 0.0;
@@ -90,7 +90,7 @@ pub fn step(s: State, t: u64, m: &mut Mem) -> Act {
                     0 => { gd(m, t, 900, 450); Act::Right }
                     1 => { gd(m, t, 950, 550); Act::Left }
                     2 => { gd(m, t, 850, 420); Act::Jump }
-                    _ => { m.map_step = 1; gd(m, t, 800, 550); Act::Map }
+                    _ => { m.map_step = 1; gd(m, t, 2100, 1900); Act::Map }
                 };
             }
         }
