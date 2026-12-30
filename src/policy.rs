@@ -51,9 +51,9 @@ pub fn step(s: State, t: u64, m: &mut Mem) -> Act {
     if t < m.cd[0] { return Act::Idle; }
 
     if s.map_open {
-        return if m.map_step == 1 { m.map_step = 2; m.cd[0] = t + 380; Act::Lock }
-        else if m.map_step == 2 { m.map_turns = s.map_turn; m.map_cd = t + 6000; m.map_step = 0; gd(m, t, 800, 500); Act::Map }
-        else { m.cd[0] = t + 450; Act::Map };
+        return if m.map_step == 1 { m.map_step = 2; gd(m, t, 500, 380); Act::Lock }
+        else if m.map_step == 2 { m.map_turns = s.map_turn; m.map_cd = t + 6000; m.map_step = 0; gd(m, t, 800, 500); Act::Heavy }
+        else { m.cd[0] = t + 450; Act::Heavy };
     }
     if m.map_step > 0 { m.map_step = 0; }
     if !engaged && m.map_turns > 0 {

@@ -53,12 +53,12 @@ impl Vision {
             (r as u16 + g as u16 + b as u16) < 240
         }) >= 0.77;
         if self.tick.is_multiple_of(4) {
-            self.last_prompt = has_e_prompt(bgra);
-            self.last_dot = find_dot(bgra);
-            self.last_trail = open_trail(bgra);
             let (mo, mt) = map_scan(bgra, hud_ok);
             self.last_map_open = mo;
             self.last_map_turn = mt;
+            self.last_prompt = if mo { false } else { has_e_prompt(bgra) };
+            self.last_dot = if mo { None } else { find_dot(bgra) };
+            self.last_trail = open_trail(bgra);
         }
         self.tick = self.tick.wrapping_add(1);
         let dot = self.last_dot;
@@ -267,7 +267,7 @@ fn map_scan(bgra: &[u8], hud_ok: bool) -> (bool, u8) {
             if r > b.saturating_add(25) && r > 80 { warm += 1; }
         }
     }
-    if top_dark < 30 || bot_dark < 16 || warm < 13 { return (false, 0); }
+    if top_dark < 30 || bot_dark < 16 || warm < 10 { return (false, 0); }
 
     let (mut best_deg, mut best_luma) = (0.0f32, -1.0f32);
     for step in 0..8 {
