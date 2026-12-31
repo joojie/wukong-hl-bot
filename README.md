@@ -2,13 +2,13 @@
 
 > **Work in progress.** A live, pure-Rust **Heuristic Learning (HL)** bot with **zero neural networks**, **zero runtime LLM tokens**, and **zero external crate dependencies** (`Cargo.toml` uses only `std` + direct OS FFI).
 
-Current reflex policy size (`src/policy.rs`): **`4,930 bytes`** (comments & formatting included — still under 5 KB).
+Current reflex policy size (`src/policy.rs`): **`4,904 bytes`** (still under 5 KB after **27 live HL iterations**!).
 
 ---
 
 ## Why This Exists
 
-Inspired by Jiayi Weng's (`@Trinkle23897`) **Heuristic Learning** (*"Beating Neural Nets with Code"*) and Jiahui Lei's (`@JiahuiLei1998`) real-world [`Heuristic-Mimic`](https://github.com/JiahuiLei/Heuristic-Mimic): instead of training a neural network on pixels, a coding agent runs a closed feedback loop directly in **program space** — observing live combat/navigation trajectories (`run.csv`), diagnosing real failures, and iteratively editing a tiny deterministic policy (`src/policy.rs`).
+Inspired by Jiayi Weng's (`@Trinkle23897`) **Heuristic Learning** (*"Beating Neural Nets with Code"*), Jiahui Lei's (`@JiahuiLei1998`) real-world [`Heuristic-Mimic`](https://github.com/JiahuiLei/Heuristic-Mimic), and [`sqc-cyh/SwiftVO`](https://github.com/sqc-cyh/SwiftVO): instead of training a neural network on pixels, a coding agent runs a closed feedback loop directly in **program space** — observing live combat/navigation trajectories (`run.csv`), diagnosing real failures, and iteratively editing a tiny deterministic policy (`src/policy.rs`).
 
 > *"Seen this way, a reflex might just be a cache for intelligence."*
 
@@ -18,12 +18,14 @@ Inspired by Jiayi Weng's (`@Trinkle23897`) **Heuristic Learning** (*"Beating Neu
 
 | File | Role |
 |---|---|
-| `src/policy.rs` | **The evolvable reflex program** (`step(obs, t_ms, mem) -> Act`, **`4,930 B`**). Byte count is compiled in via `include_bytes!` and printed on every run. |
-| `src/vision.rs` | Zero-allocation pixel-probe perception on a `640×360` BGRA frame (`hud_ok`, HP white/red-low, Stamina, Boss HP, Focus pips, threat energy, `[E]` interact prompt, loot dot detector, 3-lane open-trail steerer, Journeyer's Chart 8-ray scan). |
-| `src/io.rs` | Native Linux `uinput` + `--stdin` PipeWire backend, Win32 FFI (`StretchBlt` + `SendInput` with UE5 scan codes), and synthetic `SimBackend` for `--dry-run`. |
-| `src/main.rs` | Fixed-rate control loop, `--delay` arming countdown, `--dump-frame` calibration helper, CSV trajectory logger (`--trace`), and HL Scoreboard. |
+| `src/policy.rs` | **The evolvable reflex program** (`step(obs, t_ms, mem) -> Act`, **`4,904 B`**). Byte count is compiled in via `include_bytes!` and printed on every run. |
+| `src/vision.rs` | Zero-allocation `640×360` BGRA perception: `hud_ok` (sunlit-rock tolerant), HP white/red-low, Stamina, blue Mana probe (`no_mana`), calibrated Focus pips, floating crimson enemy HP bars, elevated `top_lock` break, SwiftVO green-channel upper/lower strip optical flow, `[E]` prompt, loot dot, 3-lane trail compass, and 3-scan debounced Journeyer's Chart 8-ray scan. |
+| `src/io.rs` | Native Linux `uinput` + `--stdin` PipeWire backend (`Act::Back`, continuous non-blocking `Shift+W` sprint), Win32 FFI, and synthetic `SimBackend` for `--dry-run`. |
+| `src/main.rs` | Fixed-rate loop, `p50/p99/max` latency ring buffer, stale-frame guard, `--delay`, `--dump-frame`, `--trace`, and `--eval` entrypoint. |
+| `src/eval.rs` | Frozen 128-seed offline HL arena (`combat`, `loot`, `trail`, `perturb`) running in ~4 ms for human-free iteration. |
 | `scripts/pw_capture.py` | KDE Wayland / PipeWire screen-capture bridge streaming `640×360` BGRA frames to `stdin` (caches portal restore token in `/tmp/wukong_pw_token`). |
-| `docs/HEURISTIC_MIMIC_NOTES.md` | Architectural notes borrowed from `JiahuiLei/Heuristic-Mimic` (`p50/p99/max` latency, stale-frame guard, two-speed reflex/planner, monotonic arming epoch). |
+| `scripts/hl_loop.sh` / `scripts/live_run.sh` | Hands-free multi-episode live runner and quick single-run helper. |
+| `docs/` | HL architecture notes (`HEURISTIC_MIMIC_NOTES.md`, `PATH_NAV_NOTES.md`, `HL_AUTOLOOP.md`, `REFERENCES.md`). |
 
 ---
 
@@ -98,8 +100,24 @@ Our current workaround in progress is **macro navigation via the in-game map (Jo
 
 ---
 
+## Part 3 — Timestamped Field Update (`2026-12-31 06:25 PST`)
+
+27 live HL iterations in — and `src/policy.rs` is **still only `4,904 bytes`** (smaller than yesterday's `4,930 B`!) with **8/8 unit tests passing**:
+
+- **SwiftVO-inspired optical flow (`src/vision.rs`):** Replaced raw edge diffs with green-channel upper/lower strip flow (`f4.min(f12) * upper_mad`) that cancels camera yaw and rejects swaying grass flicker.
+- **Real-world stuck & map fixes:** Added `Act::Back` (`KEY_S` 750 ms + 120° turn) for rocky V-crevices, made Journeyer's Chart strictly on-demand (stuck escape stage 3), tightened parchment thresholds, debounced `map_open` across 3 consecutive scans (eliminating sunlit `Heavy` blips), and wired the 3-lane open-trail compass (`trail_dir`) into stage-0 escape.
+- **Combat & HUD hardening from real traces:**
+  - Floating thin crimson enemy HP bar detector (zero fire false positives) + calibrated Focus pips.
+  - Elevated cliff lock-on (`top_lock`) detection & break so `Back`/`Sweep` can pan free.
+  - Combat-gated `Dodge`/`Cloud`, raised threat-only engage threshold (`0.085 → 0.22`) to stop post-victory fiery-staff shadowboxing, animation-lock gated `Act::Heal` (no dropped gourd presses), blue **Mana bar probe** (`no_mana`) to skip empty-mana `Immob`/`Cloud` casts, and relaxed `hud_ok` separator ceiling (`240 → 320`) for sunlit rocks.
+- **Human-free HL loop:** Added frozen 128-seed offline arena (`./target/release/wukong-bot --eval`, ~4 ms) + hands-free multi-episode live runner (`scripts/hl_loop.sh`).
+
+---
+
 ## References & Credits
 
 - **Heuristic Learning paradigm:** Jiayi Weng (`@Trinkle23897`) — [*Beating Neural Nets with Code*](https://trinkle23897.github.io/beating-neural-nets/)
 - **Real-world HL runtime patterns:** Jiahui Lei (`@JiahuiLei1998`) — [`JiahuiLei/Heuristic-Mimic`](https://github.com/JiahuiLei/Heuristic-Mimic)
-- **Original contribution here:** Pure-Rust, zero-dependency, zero-NN live screen-capture & input bot (`640×360` PipeWire/`uinput` + Win32) combining combat reflexes, loot grabbing, 3-lane trail steering, and Journeyer's Chart 8-ray navigation in under 5 KB of `policy.rs`.
+- **Monocular visual odometry (green-channel upper/lower strip flow):** [`sqc-cyh/SwiftVO`](https://github.com/sqc-cyh/SwiftVO)
+- **Navigation & retreat heuristics:** [`koriyoshi2041/heuristic-learning-experiments`](https://github.com/koriyoshi2041/heuristic-learning-experiments)
+- **Original contribution here:** Pure-Rust, zero-dependency, zero-NN live screen-capture & input bot (`640×360` PipeWire/`uinput` + Win32) combining SwiftVO-style optical flow, combat reflexes, loot grabbing, 3-lane trail steering, and Journeyer's Chart 8-ray navigation in **`4,904 B`** of `policy.rs`.
