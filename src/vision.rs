@@ -52,8 +52,25 @@ impl Vision {
         let hud_ok = bar_fill(bgra, 0.113, 0.276, 0.928, |r, g, b| {
             (r as u16 + g as u16 + b as u16) < 240
         }) >= 0.77;
+        // Calibrated from real 16:9 Black Myth: Wukong PipeWire frames (2026-12-30).
+        // HP bar turns from white (healthy) to pink/red (low HP); empty bar is dark (~40,20,19).
+        let hp = if hud_ok {
+            bar_fill(bgra, 0.110, 0.279, 0.918, |r, g, b| {
+                (r > 175 && g > 175 && b > 175 && r.abs_diff(b) < 25)
+                    || (r > 165 && g < 165 && b < 165 && r > g.saturating_add(40))
+            })
+        } else {
+            0.0
+        };
+        let stamina = if hud_ok {
+            bar_fill(bgra, 0.110, 0.279, 0.947, |r, g, b| {
+                r > 160 && g > 130 && b < 120 && r > b.saturating_add(55)
+            })
+        } else {
+            0.0
+        };
         if self.tick.is_multiple_of(4) {
-            let (mo, mt) = map_scan(bgra, hud_ok);
+            let (mo, mt) = map_scan(bgra, hp > 0.05 || stamina > 0.05);
             self.last_map_open = mo;
             self.last_map_turn = mt;
             self.last_prompt = if mo { false } else { has_e_prompt(bgra) };
@@ -64,23 +81,8 @@ impl Vision {
         let dot = self.last_dot;
         let flow = self.edge_flow(bgra);
         State {
-            // Calibrated from real 16:9 Black Myth: Wukong PipeWire frames (2026-12-30).
-            // HP bar turns from white (healthy) to pink/red (low HP); empty bar is dark (~40,20,19).
-            hp: if hud_ok {
-                bar_fill(bgra, 0.110, 0.279, 0.918, |r, g, b| {
-                    (r > 175 && g > 175 && b > 175 && r.abs_diff(b) < 25)
-                        || (r > 165 && g < 165 && b < 165 && r > g.saturating_add(40))
-                })
-            } else {
-                0.0
-            },
-            stamina: if hud_ok {
-                bar_fill(bgra, 0.110, 0.279, 0.947, |r, g, b| {
-                    r > 160 && g > 130 && b < 120 && r > b.saturating_add(55)
-                })
-            } else {
-                0.0
-            },
+            hp,
+            stamina,
             // Neutral white or deep crimson only (rejects warm yellow/tan sunlit rocks).
             boss_hp: bar_fill(bgra, 0.25, 0.75, 0.865, |r, g, b| {
                 (r > 185 && g > 185 && b > 185 && r.abs_diff(b) < 22)
@@ -184,8 +186,8 @@ fn focus_pips(bgra: &[u8]) -> u8 {
 fn has_e_prompt(bgra: &[u8]) -> bool {
     let is_w = |x, y| { let (r, g, b) = px(bgra, x, y); r > 180 && g > 175 && b > 170 && r.abs_diff(b) < 20 };
     let is_d = |x, y| { let (r, g, b) = px(bgra, x, y); (r as u16 + g as u16 + b as u16) < 210 };
-    for y in (120..290).step_by(2) {
-        for x in (170..450).step_by(2) {
+    for y in (90..310).step_by(2) {
+        for x in (110..560).step_by(2) {
             if !is_w(x, y) { continue; }
             let mut top_w = 0;
             let mut bot_w = 0;
@@ -259,15 +261,15 @@ fn map_scan(bgra: &[u8], hud_ok: bool) -> (bool, u8) {
     if hud_ok { return (false, 0); }
     let lsum = |x, y| { let (r, g, b) = px(bgra, x, y); r as u16 + g as u16 + b as u16 };
     let top_dark = (100..540).step_by(10).filter(|&x| lsum(x, 18) < 150).count();
-    let bot_dark = (440..620).step_by(8).filter(|&x| lsum(x, 348) < 160).count();
+    let bot_dark = (440..620).step_by(8).filter(|&x| lsum(x, 348) < 180).count();
     let mut warm = 0u8;
     for gy in 0..4 {
         for gx in 0..4 {
             let (r, _, b) = px(bgra, 120 + gx * 120, 80 + gy * 65);
-            if r > b.saturating_add(25) && r > 80 { warm += 1; }
+            if r > b.saturating_add(15) && r > 50 { warm += 1; }
         }
     }
-    if top_dark < 30 || bot_dark < 16 || warm < 10 { return (false, 0); }
+    let open = top_dark >= 28 && bot_dark >= 10 && warm >= 6;
 
     let (mut best_deg, mut best_luma) = (0.0f32, -1.0f32);
     for step in 0..8 {
@@ -290,7 +292,7 @@ fn map_scan(bgra: &[u8], hud_ok: bool) -> (bool, u8) {
             if r > 130 && r.abs_diff(b) < 18 { sx_sum += x as f32; sy_sum += y as f32; n += 1; }
         }
     }
-    if n < 3 { return (true, 1); }
+    if n < 3 { return (open, 1); }
     let (cx, cy) = (sx_sum / n as f32, sy_sum / n as f32);
     let (mut tx, mut ty, mut max_d2) = (cx, cy, -1.0f32);
     for y in 166..194 {
@@ -305,5 +307,5 @@ fn map_scan(bgra: &[u8], hud_ok: bool) -> (bool, u8) {
     let tri_deg = (tx - cx).atan2(-(ty - cy)).to_degrees().rem_euclid(360.0);
     let delta = (best_deg - tri_deg).rem_euclid(360.0);
     let turns = (((delta + 45.0) / 90.0) as u8) % 4;
-    (true, turns)
+    (open, turns)
 }

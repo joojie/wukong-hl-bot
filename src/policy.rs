@@ -24,7 +24,6 @@ pub struct Mem {
     sprint_n: u8,
     map_step: u8,
     map_turns: u8,
-    map_cd: u64,
 }
 
 fn rst(m: &mut Mem) { m.sprint_n = 0; m.fwd_max = 0.0; m.esc_stage = 0; m.free_streak = 0; }
@@ -50,9 +49,9 @@ pub fn step(s: State, t: u64, m: &mut Mem) -> Act {
     if s.hp > 0.06 && s.hp < 0.45 && t >= m.cd[2] { m.cd[2]=t+3000; m.cd[0]=t+900; m.self_guard=t+900; return Act::Heal; }
     if t < m.cd[0] { return Act::Idle; }
 
-    if s.map_open {
+    if s.map_open || (m.map_step > 0 && s.hp == 0.0) {
         return if m.map_step == 1 { m.map_step = 2; gd(m, t, 600, 450); Act::Lock }
-        else if m.map_step == 2 { m.map_turns = s.map_turn; m.map_cd = t + 8000; m.map_step = 0; gd(m, t, 1400, 1100); Act::Heavy }
+        else if m.map_step == 2 { m.map_turns = s.map_turn; m.map_step = 0; gd(m, t, 1400, 1100); Act::Heavy }
         else { gd(m, t, 1400, 1100); Act::Heavy };
     }
     if m.map_step > 0 { m.map_step = 0; }
@@ -75,10 +74,8 @@ pub fn step(s: State, t: u64, m: &mut Mem) -> Act {
     m.aim_streak = 0;
 
     if !engaged {
-        if m.map_cd == 0 { m.map_cd = t + 4000; }
-        if t >= m.map_cd { m.map_cd = t + 9000; m.map_step = 1; rst(m); gd(m, t, 2100, 1900); return Act::Map; }
-        if m.sprint_n >= 2 {
-            let stuck = m.fwd_max < 0.16;
+        if m.sprint_n >= 4 {
+            let stuck = m.fwd_max < 0.14;
             m.sprint_n = 0; m.fwd_max = 0.0;
             if !stuck {
                 m.free_streak += 1;

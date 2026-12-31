@@ -352,6 +352,7 @@ pub mod linux {
         uinput: File,
         stdin: io::Stdin,
         eof: bool,
+        sprinting: bool,
     }
 
     impl LinuxBackend {
@@ -386,7 +387,7 @@ pub mod linux {
                 }
             }
             thread::sleep(Duration::from_millis(120));
-            Self { uinput, stdin: io::stdin(), eof: false }
+            Self { uinput, stdin: io::stdin(), eof: false, sprinting: false }
         }
 
         fn emit(&mut self, type_: u16, code: u16, value: i32) {
@@ -419,6 +420,19 @@ pub mod linux {
             self.emit(EV_SYN, SYN_REPORT, 0);
         }
 
+        fn set_sprint(&mut self, on: bool) {
+            if self.sprinting == on { return; }
+            self.sprinting = on;
+            if on {
+                self.emit(EV_KEY, KEY_LEFTSHIFT, 1);
+                self.emit(EV_KEY, KEY_W, 1);
+            } else {
+                self.emit(EV_KEY, KEY_W, 0);
+                self.emit(EV_KEY, KEY_LEFTSHIFT, 0);
+            }
+            self.emit(EV_SYN, SYN_REPORT, 0);
+        }
+
         fn pan_x(&mut self, dx: i32) {
             let step = dx / 16;
             for _ in 0..16 {
@@ -431,6 +445,7 @@ pub mod linux {
 
     impl Drop for LinuxBackend {
         fn drop(&mut self) {
+            self.set_sprint(false);
             unsafe { ioctl(self.uinput.as_raw_fd(), UI_DEV_DESTROY); }
         }
     }
@@ -443,6 +458,9 @@ pub mod linux {
         }
 
         fn send(&mut self, act: Act) {
+            if !matches!(act, Act::Idle | Act::Sprint) {
+                self.set_sprint(false);
+            }
             match act {
                 Act::Idle => {}
                 Act::Light => self.tap(BTN_LEFT),
@@ -457,7 +475,7 @@ pub mod linux {
                 Act::Interact => self.tap(KEY_E),
                 Act::AimL => self.pan_x(-100),
                 Act::AimR => self.pan_x(100),
-                Act::Sprint => self.hold_chord(KEY_LEFTSHIFT, KEY_W, 320),
+                Act::Sprint => self.set_sprint(true),
                 Act::Left => self.hold(KEY_A, 500),
                 Act::Right => self.hold(KEY_D, 420),
                 Act::Jump => self.hold_chord(KEY_W, KEY_M, 260),
