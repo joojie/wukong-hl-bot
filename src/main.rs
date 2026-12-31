@@ -44,7 +44,7 @@ fn main() {
     let mut frame = vec![0u8; W * H * 4];
     let (mut vis, mut mem) = (Vision::new(), Mem::default());
     let (mut paused, mut ticks, mut total_us, mut dmg_taken, mut dmg_dealt) = (false, 0u64, 0u128, 0.0f32, 0.0f32);
-    let (mut prev_hp, mut prev_boss, mut acts) = (1.0f32, 1.0f32, [0u32; 18]);
+    let (mut prev_hp, mut prev_boss, mut acts) = (1.0f32, 1.0f32, [0u32; 19]);
     let (mut lat_ring, mut max_us, mut stale_frames) = ([0u32; 1024], 0u32, 0u32);
     let period = Duration::from_millis(1000 / hz);
     let mut t0 = Instant::now();
@@ -90,14 +90,14 @@ fn main() {
 
         if !dry_run && ticks > 0 && cap_ms > 150 {
             stale_frames += 1;
-            if matches!(act, Act::Light | Act::Heavy | Act::Heal | Act::Fwd | Act::AimL | Act::AimR | Act::Sprint | Act::Left | Act::Right | Act::Jump | Act::Map) {
+            if matches!(act, Act::Light | Act::Heavy | Act::Heal | Act::Fwd | Act::AimL | Act::AimR | Act::Sprint | Act::Left | Act::Right | Act::Jump | Act::Map | Act::Back) {
                 act = Act::Idle;
             }
         }
         backend.send(act);
 
         if ticks > 0 {
-            if s.hp < prev_hp { dmg_taken += prev_hp - s.hp; }
+            if prev_hp > 0.05 && s.hp > 0.05 && s.hp < prev_hp { dmg_taken += prev_hp - s.hp; }
             if s.boss_hp < prev_boss { dmg_dealt += prev_boss - s.boss_hp; }
         }
         prev_hp = s.hp; prev_boss = s.boss_hp;
@@ -113,6 +113,9 @@ fn main() {
         }
     }
 
+    if ticks > 5 {
+        if let Some(p) = &dump_path { dump_ppm(&format!("{p}.end.ppm"), &frame); }
+    }
     let avg_us = total_us.checked_div(ticks as u128).unwrap_or(0);
     let lat_n = (ticks as usize).min(lat_ring.len());
     let (p50_us, p99_us) = percentiles(&mut lat_ring[..lat_n]);
@@ -120,8 +123,8 @@ fn main() {
     println!("policy_bytes={POLICY_BYTES} ticks={ticks} avg_vision_policy_us={avg_us} p50_us={p50_us} p99_us={p99_us} max_us={max_us} stale_frames={stale_frames}");
     println!("boss_dmg_dealt={dmg_dealt:.2} player_dmg_taken={dmg_taken:.2} end_hp={prev_hp:.2} end_boss_hp={prev_boss:.2}");
     println!("odom: end_pos=({:.1}, {:.1}) yaw={}deg", mem.pos_x, mem.pos_y, mem.yaw_deg);
-    println!("acts: Idle={} Light={} Heavy={} Dodge={} Heal={} Immob={} Cloud={} Lock={} Sweep={} Fwd={} Grab={} AimL={} AimR={} Run={} L={} R={} Jmp={} Map={}",
-        acts[0], acts[1], acts[2], acts[3], acts[4], acts[5], acts[6], acts[7], acts[8], acts[9], acts[10], acts[11], acts[12], acts[13], acts[14], acts[15], acts[16], acts[17]);
+    println!("acts: Idle={} Light={} Heavy={} Dodge={} Heal={} Immob={} Cloud={} Lock={} Sweep={} Fwd={} Grab={} AimL={} AimR={} Run={} L={} R={} Jmp={} Map={} Back={}",
+        acts[0], acts[1], acts[2], acts[3], acts[4], acts[5], acts[6], acts[7], acts[8], acts[9], acts[10], acts[11], acts[12], acts[13], acts[14], acts[15], acts[16], acts[17], acts[18]);
 }
 
 fn arg_val(args: &[String], key: &str) -> Option<String> {

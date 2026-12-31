@@ -47,7 +47,7 @@ impl Backend for SimBackend {
         draw_bar(bgra, 0.110, 0.279, 0.918, self.hp, (210, 211, 212));
         draw_bar(bgra, 0.110, 0.279, 0.947, self.stamina, (100, 153, 188));
         draw_bar(bgra, 0.25, 0.75, 0.865, self.boss_hp, (220, 220, 230));
-        const PIPS: [(f32, f32); 3] = [(0.885, 0.905), (0.905, 0.895), (0.922, 0.882)];
+        const PIPS: [(f32, f32); 3] = [(0.949, 0.927), (0.941, 0.952), (0.933, 0.968)];
         for (i, &(nx, ny)) in PIPS.iter().enumerate() {
             if self.focus as usize > i {
                 set_px(bgra, (nx * (W - 1) as f32) as usize, (ny * (H - 1) as f32) as usize, (180, 235, 245));
@@ -76,7 +76,7 @@ impl Backend for SimBackend {
             Act::Heal => self.hp = (self.hp + 0.45).min(1.0),
             Act::Immob => self.immob_until = self.tick + 60,
             Act::Cloud => self.flash_ticks = 0,
-            Act::Lock | Act::Sweep | Act::Fwd | Act::Interact | Act::AimL | Act::AimR | Act::Sprint | Act::Left | Act::Right | Act::Jump | Act::Map => {}
+            Act::Lock | Act::Sweep | Act::Fwd | Act::Interact | Act::AimL | Act::AimR | Act::Sprint | Act::Left | Act::Right | Act::Jump | Act::Map | Act::Back => {}
         }
     }
 
@@ -217,6 +217,7 @@ pub mod win {
                 Act::Right => hold_key(0x44, 420),          // D
                 Act::Jump => hold_chord(0x57, 0x4D, 260),   // W + M
                 Act::Map => tap_key(0x09),                  // Tab
+                Act::Back => { hold_key(0x53, 750); pan_x(1280); } // S + 120deg
             }
         }
 
@@ -304,6 +305,7 @@ pub mod linux {
     const KEY_E: u16 = 18;
     const KEY_R: u16 = 19;
     const KEY_A: u16 = 30;
+    const KEY_S: u16 = 31;
     const KEY_D: u16 = 32;
     const KEY_LEFTSHIFT: u16 = 42;
     const KEY_M: u16 = 50;
@@ -365,7 +367,7 @@ pub mod linux {
             unsafe {
                 ioctl(fd, UI_SET_EVBIT, EV_KEY as i32);
                 ioctl(fd, UI_SET_EVBIT, EV_REL as i32);
-                for code in [KEY_1, KEY_2, KEY_TAB, KEY_W, KEY_A, KEY_D, KEY_E, KEY_R, KEY_LEFTSHIFT, KEY_M, KEY_SPACE, BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
+                for code in [KEY_1, KEY_2, KEY_TAB, KEY_W, KEY_A, KEY_S, KEY_D, KEY_E, KEY_R, KEY_LEFTSHIFT, KEY_M, KEY_SPACE, BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
                     ioctl(fd, UI_SET_KEYBIT, code as i32);
                 }
                 for axis in [REL_X, REL_Y] {
@@ -480,6 +482,7 @@ pub mod linux {
                 Act::Right => self.hold(KEY_D, 420),
                 Act::Jump => self.hold_chord(KEY_W, KEY_M, 260),
                 Act::Map => self.tap(KEY_TAB),
+                Act::Back => { self.hold(KEY_S, 750); self.pan_x(1280); }
             }
         }
 
