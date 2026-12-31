@@ -1,3 +1,4 @@
+mod eval;
 mod io;
 mod policy;
 mod vision;
@@ -11,6 +12,11 @@ const POLICY_BYTES: usize = include_bytes!("policy.rs").len();
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.iter().any(|a| a == "--eval") {
+        let verbose = args.iter().any(|a| a == "--eval-verbose");
+        eval::run_eval(POLICY_BYTES, verbose);
+        return;
+    }
     let use_stdin = args.iter().any(|a| a == "--stdin");
     let dry_run = !use_stdin && (args.iter().any(|a| a == "--dry-run") || !cfg!(windows));
     let trace_path = arg_val(&args, "--trace");
