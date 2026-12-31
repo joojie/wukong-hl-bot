@@ -28,7 +28,23 @@
 - **Apply to `wukong-bot`:**
   - Because opening and closing Journeyer's Chart costs **`~3.3 s`** (`1.9s` fade-in + `1.4s` fade-out), check if **any** side lane is still open locally before triggering a full map re-scan.
 
+## 3 Visual Odometry Gems from [`sqc-cyh/SwiftVO`](https://github.com/sqc-cyh/SwiftVO)
+*(9,093 B HL monocular VO, 91.13 FPS on 1 CPU thread, zero GPU/NN — we only need the 3 structural ideas, not its 1,065 dataset-fitted coefficients.)*
+
+### 1. Upper Image = Yaw, Lower Image = Forward/Lateral Motion
+- **How SwiftVO does it:** Estimates **yaw** from horizontal shift in the **upper image** (distant walls/sky shift uniformly when rotating), then **subtracts that yaw** from the **lower image** (ground plane/trail) to separate forward and lateral motion.
+- **Apply to `wukong-bot`:** Cleanly distinguishes *"camera turned"*, *"walking forward"*, and *"running into a rock wall while animating"* — upgrading `mem.pos_x, mem.pos_y, mem.yaw_deg` from key-press dead-reckoning to real pixel-verified motion.
+
+### 2. Green-Channel Strip Matching on a Coarse Grid (`18×30`)
+- **How SwiftVO does it:** Uses **only the green channel** (sharpest luminance SNR), compensates for vertical offset, and estimates horizontal displacement on an `18×30` grid.
+- **Apply to `wukong-bot`:** In zero-alloc Rust on our `640×360` BGRA buffer, this runs in tens of microseconds with zero external crates.
+
+### 3. Multi-Stride Matching (`1, 4, and 12 frames`)
+- **How SwiftVO does it:** Compares against **1, 4, and 12 frames ago** alongside running motion stats.
+- **Apply to `wukong-bot`:** Captures both **fast flicks/dodges** (1-frame) and **slow wall-sliding / creep** (12-frame) that single-frame diffs miss.
+
 ## Suggested Single-Change Order
 1. **Sprint gating (`src/policy.rs`):** Only `Act::Run` when center lane is open and `map_turns == 0`.
 2. **Stuck backstep (`src/io.rs` / `src/policy.rs`):** Optional brief `Back` (`S`) step before jumping/re-opening map when wedged.
-3. **Side-lane detour check before map reopen:** Prefer a cheap local steer over a `3.3 s` map cycle when a side lane is clearly open.
+3. **Side-lane detour check before map reopen:** Already partially landed (`eec035e` on-demand map nav on stuck stage 3 only).
+4. **Minimal SwiftVO yaw + forward check (`src/vision.rs`):** ~30–40 lines of zero-alloc green-channel upper/lower strip matching to sharpen `fwd_max` stuck detection and measure actual camera turn angle.
