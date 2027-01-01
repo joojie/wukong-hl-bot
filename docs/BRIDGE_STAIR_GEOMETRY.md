@@ -70,6 +70,24 @@ score(b) = +w_period * periodicity(b)     // ordered stone blocks / stair treads
 
 ---
 
+## Persistent Memory: 49-Byte `7×7` Ego-Centric Local Footing Map (from [`rpm-lab-umn/perceptive-locomotion`](https://rpm-lab-umn.github.io/perceptive-locomotion/))
+
+Right now our vision reacts *memorylessly* to single frames — the moment Wukong glances right, it **forgets** the rock wall or bridge drop-off it just saw on its left.
+
+Inspired by UMN's *Old Ideas, New Authors* (two tiny `7×7` ground grids, zero RL/MPC), keep a **single `7×7` ego-centric cost map (`[i8; 49]` — 49 bytes!)** centered on Wukong's upcoming path:
+- **Positive cell score (`> 0`):** supported ground (ordered stone-block/stair periodicity + `underfoot_sim` match + clear corridor).
+- **Negative cell score (`< 0`):** poor support / canyon drop-off or solid wall (`Hazard::Wall`).
+- **Decay + yaw shift:** Each frame decays stale cells slightly toward `0` (unknown) and shifts/rotates the grid using SwiftVO yaw / action turn (`Left`/`Right`/`Glance`).
+- **Decision:** Sample the forward cone of cells right where Wukong is about to step — pick the highest-support contiguous lane and **never step into negative (drop-off / wall) cells** even after a glance moves them off-screen!
+
+This ties the whole zero-NN stack together:
+- **SwiftVO** → tracks turn/motion delta
+- **Zephyr Camera (`src/corridor.rs`)** → finds corridor edges & walls
+- **Periodicity Lock** → locks onto ordered stone bridges & linear stairs
+- **`7×7` Local Map (`[i8; 49]`)** → remembers walls, drop-offs, and safe blocks across camera turns
+
+---
+
 ## Standalone-First Rollout Plan (Zero Risk to Working Core)
 
 1. **Prototype in a standalone shadow module (or inside `src/scene.rs` / `src/bridge.rs`):**
