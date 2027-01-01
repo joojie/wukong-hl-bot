@@ -11,6 +11,14 @@ pub trait Backend {
     fn poll(&mut self) -> Ctrl;
     /// Full-zoom then center the Journeyer's Chart (only called when map is confirmed open).
     fn map_zoom_center(&mut self) {}
+    /// Pitch camera vertically via REL_Y (only implemented on live backends).
+    fn pitch_step(&mut self, _dy: i32) {}
+    /// Yaw camera horizontally via REL_X without releasing sprint (live backends only).
+    fn yaw_step(&mut self, _dx: i32) {}
+    /// Stop all forward/sprint movement cleanly (live backends only).
+    fn stop_moving(&mut self) {}
+    /// Tap Escape to dismiss accidental Pause/Equipment menus (live backends only).
+    fn tap_esc(&mut self) {}
 }
 
 /// Synthetic boss-fight renderer for --dry-run and non-Windows verification.
@@ -305,6 +313,7 @@ pub mod linux {
     const REL_Y: u16 = 0x01;
     const REL_WHEEL: u16 = 0x08;
 
+    const KEY_ESC: u16 = 1;
     const KEY_1: u16 = 2;
     const KEY_2: u16 = 3;
     const KEY_TAB: u16 = 15;
@@ -375,7 +384,7 @@ pub mod linux {
             unsafe {
                 ioctl(fd, UI_SET_EVBIT, EV_KEY as i32);
                 ioctl(fd, UI_SET_EVBIT, EV_REL as i32);
-                for code in [KEY_1, KEY_2, KEY_TAB, KEY_W, KEY_A, KEY_S, KEY_D, KEY_E, KEY_R, KEY_LEFTSHIFT, KEY_M, KEY_SPACE, BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
+                for code in [KEY_ESC, KEY_1, KEY_2, KEY_TAB, KEY_W, KEY_A, KEY_S, KEY_D, KEY_E, KEY_R, KEY_LEFTSHIFT, KEY_M, KEY_SPACE, BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
                     ioctl(fd, UI_SET_KEYBIT, code as i32);
                 }
                 for axis in [REL_X, REL_Y, REL_WHEEL] {
@@ -462,6 +471,16 @@ pub mod linux {
                 thread::sleep(Duration::from_millis(2));
             }
         }
+
+        fn pan_y(&mut self, dy: i32) {
+            let n = (dy.unsigned_abs() / 30).clamp(1, 16);
+            let step = dy / n as i32;
+            for _ in 0..n {
+                self.emit(EV_REL, REL_Y, step);
+                self.emit(EV_SYN, SYN_REPORT, 0);
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
     }
 
     impl Drop for LinuxBackend {
@@ -538,6 +557,23 @@ pub mod linux {
             thread::sleep(Duration::from_millis(120));
             self.tap(BTN_MIDDLE);
             thread::sleep(Duration::from_millis(120));
+        }
+
+        fn pitch_step(&mut self, dy: i32) {
+            self.pan_y(dy);
+        }
+
+        fn yaw_step(&mut self, dx: i32) {
+            self.pan_x(dx);
+        }
+
+        fn stop_moving(&mut self) {
+            self.set_sprint(false);
+        }
+
+        fn tap_esc(&mut self) {
+            self.set_sprint(false);
+            self.tap(KEY_ESC);
         }
     }
 }

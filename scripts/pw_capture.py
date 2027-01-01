@@ -53,7 +53,7 @@ def clear_token() -> None:
         pass
 
 
-def run_once(fps: int, restore_tok: str) -> tuple[int, bool]:
+def run_once(fps: int, restore_tok: str, width: int, height: int) -> tuple[int, bool]:
     """Returns (exit_code, retry_without_token)."""
     bus = dbus.SessionBus()
     portal = bus.get_object(PORTAL_BUS, PORTAL_PATH)
@@ -95,10 +95,10 @@ def run_once(fps: int, restore_tok: str) -> tuple[int, bool]:
             f"pipewiresrc fd={pw_fd} path={node_id} do-timestamp=true ! "
             f"queue max-size-buffers=1 leaky=downstream ! "
             f"videoconvert ! videoscale ! "
-            f"video/x-raw,format=BGRA,width=640,height=360 ! "
+            f"video/x-raw,format=BGRA,width={width},height={height} ! "
             f"fdsink fd=1 sync=false"
         )
-        log(f"starting PipeWire stream node={node_id} @ target {fps} fps -> 640x360 BGRA")
+        log(f"starting PipeWire stream node={node_id} @ target {fps} fps -> {width}x{height} BGRA")
         pipeline = Gst.parse_launch(desc)
         state["pipeline"] = pipeline
         gb = pipeline.get_bus()
@@ -177,16 +177,31 @@ def run_once(fps: int, restore_tok: str) -> tuple[int, bool]:
     return state["rc"], state["retry"]
 
 
+def parse_int_flag(argv: list[str], flag: str, default: int) -> int:
+    for i, a in enumerate(argv):
+        if a == flag and i + 1 < len(argv):
+            return int(argv[i + 1])
+    return default
+
+
 def main() -> None:
-    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    raw = sys.argv[1:]
+    width = parse_int_flag(raw, "--width", 640)
+    height = parse_int_flag(raw, "--height", 360)
+    skip = set()
+    for i, a in enumerate(raw):
+        if a in ("--width", "--height"):
+            skip.add(i)
+            skip.add(i + 1)
+    args = [a for i, a in enumerate(raw) if i not in skip and not a.startswith("-")]
     fps = int(args[0]) if args else 60
     DBusGMainLoop(set_as_default=True)
     Gst.init(None)
 
     tok = load_token()
-    rc, retry = run_once(fps, tok)
+    rc, retry = run_once(fps, tok, width, height)
     if retry:
-        rc, _ = run_once(fps, "")
+        rc, _ = run_once(fps, "", width, height)
     sys.exit(rc)
 
 

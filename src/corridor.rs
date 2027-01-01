@@ -125,17 +125,24 @@ fn scan_hazards(bgra: &[u8]) -> (Hazard, u16) {
     // Textured rock-wall density check first: close dark rock/stone walls with
     // mortar seams would otherwise return Ridge on a single seam row before
     // reaching the wall fallback.
-    let (mut hits, mut total, mut luma_sum) = (0u32, 0u32, 0u32);
+    let (mut v_hits, mut h_hits, mut total, mut luma_sum) = (0u32, 0u32, 0u32, 0u32);
     let mut ty = 130usize;
     while ty <= 202 {
         let mut tx = 220usize;
         while tx <= 420 {
             let a = px(bgra, tx, ty);
             let b = px(bgra, tx, ty + 4);
+            let c = px(bgra, tx + 4, ty);
             let ba = brightness(a);
+            let thr = 36 + ba / 12;
+            let dy = contrast(a, b);
+            let dx = contrast(a, c);
             luma_sum += (ba / 3) as u32;
-            if contrast(a, b) > 36 + ba / 12 {
-                hits += 1;
+            // Distinguish horizontal stair treads/planks from vertical/craggy rock walls.
+            if dy > thr && dy * 10 >= dx * 13 {
+                h_hits += 1;
+            } else if dx > thr || (dy > thr && dx * 10 >= dy * 9) {
+                v_hits += 1;
             }
             total += 1;
             tx += 10;
@@ -144,7 +151,20 @@ fn scan_hazards(bgra: &[u8]) -> (Hazard, u16) {
     }
     if total > 0 {
         let mean_luma = luma_sum / total;
-        if hits * 100 >= total * 18 && mean_luma > 15 && mean_luma < 60 {
+        let (mut up_sum, mut up_cnt) = (0u32, 0u32);
+        let mut uy = 30usize;
+        while uy <= 80 {
+            let mut ux = 140usize;
+            while ux <= 500 {
+                up_sum += (brightness(px(bgra, ux, uy)) / 3) as u32;
+                up_cnt += 1;
+                ux += 20;
+            }
+            uy += 10;
+        }
+        let up_luma = if up_cnt > 0 { up_sum / up_cnt } else { 0 };
+        // Close impassable walls also occlude the upper frame (no bright sky above: up_luma < 75).
+        if v_hits * 100 >= total * 14 && v_hits * 10 >= h_hits * 7 && mean_luma > 15 && mean_luma < 60 && up_luma < 75 {
             return (Hazard::Wall, 170);
         }
     }
@@ -346,6 +366,67 @@ pub fn scan(bgra: &[u8]) -> CorridorView {
     view
 }
 
+/// Monarch active-vision clearance score: higher means a clearer, centered open path.
+pub fn open_score(v: CorridorView) -> i16 {
+    let mut s = 0i16;
+    match v.hazard {
+        Hazard::Wall => s -= 100 + v.hazard_row as i16,
+        Hazard::Ridge => s -= 25,
+        Hazard::None => {}
+    }
+    if v.valid {
+        s += v.inliers as i16 * 12 - (v.center_x.abs() * 40.0) as i16;
+    }
+    s += match v.surface {
+        Surface::Smooth => 15,
+        Surface::Textured => 5,
+        Surface::Rough => -15,
+    };
+    s
+}
+
+/// Monarch horizon pitch hint (zero allocs, strided):
+/// -1 => pitched too far DOWN (LookUp), +1 => pitched too far UP (LookDown), 0 => sweet spot.
+pub fn pitch_hint(bgra: &[u8]) -> i8 {
+    if bgra.len() < W * H * 4 {
+        return 0;
+    }
+    let band_stats = |y0: usize, y1: usize| -> (u32, u32) {
+        let (mut luma_sum, mut tex_hits, mut cnt) = (0u32, 0u32, 0u32);
+        let mut y = y0;
+        while y < y1 {
+            let mut x = 80usize;
+            while x < W - 80 {
+                let a = px(bgra, x, y);
+                let b = px(bgra, x + 8, y);
+                let ba = brightness(a);
+                luma_sum += (ba / 3) as u32;
+                if contrast(a, b) > 36 + ba / 12 {
+                    tex_hits += 1;
+                }
+                cnt += 1;
+                x += 16;
+            }
+            y += 8;
+        }
+        if cnt == 0 { (0, 0) } else { (luma_sum / cnt, tex_hits * 100 / cnt) }
+    };
+    let (up_luma, up_tex) = band_stats(16, 72);
+    let (mid_luma, mid_tex) = band_stats(100, 160);
+    let (lo_luma, _) = band_stats(220, 300);
+    // Bright sky (open or behind tree branches) extending into mid-frame -> pitched too far UP (LookDown).
+    if (up_luma >= 125 && mid_luma >= 115 && up_tex <= 15 && mid_tex <= 15)
+        || (up_luma >= 100 && mid_luma >= 75 && up_luma >= lo_luma + 30 && mid_luma >= lo_luma + 10)
+    {
+        1
+    // Upper frame packed with dark textured near-ground (not bright sky/branches) -> LookUp.
+    } else if up_luma > 15 && up_luma < 90 && up_luma < mid_luma + 15 && up_tex >= 30 {
+        -1
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,5 +533,54 @@ mod tests {
         }
         let v = scan(&frame);
         assert_eq!(v.hazard, Hazard::Wall, "expected textured rock wall to trigger Wall hazard: {v:?}");
+    }
+
+    #[test]
+    fn open_score_prefers_open_corridor_over_wall() {
+        let open = CorridorView {
+            pairs: 12, inliers: 12, valid: true, single_wall: false,
+            center_x: 0.0, slope: 0.0, hazard: Hazard::None, hazard_row: 0, surface: Surface::Smooth,
+        };
+        let wall = CorridorView {
+            pairs: 10, inliers: 8, valid: true, single_wall: false,
+            center_x: 0.1, slope: 0.0, hazard: Hazard::Wall, hazard_row: 170, surface: Surface::Rough,
+        };
+        assert!(open_score(open) > 100);
+        assert!(open_score(wall) < -100);
+        assert!(open_score(open) > open_score(wall));
+    }
+
+    #[test]
+    fn pitch_hint_detects_downward_and_upward_camera_drift() {
+        // Pitched too far UP: bright smooth sky extending past y=155 -> +1 (LookDown)
+        let mut sky = vec![0u8; W * H * 4];
+        fill_bg(&mut sky, 200, 190, 180);
+        assert_eq!(pitch_hint(&sky), 1);
+
+        // Pitched too far DOWN: high-contrast ground texture filling y=16..72 -> -1 (LookUp)
+        let mut ground = vec![0u8; W * H * 4];
+        fill_bg(&mut ground, 45, 50, 55);
+        for y in 16..180 {
+            for x in 0..W {
+                if ((x / 8) + (y / 8)) % 2 == 0 {
+                    set_px(&mut ground, x, y, 100, 110, 120);
+                }
+            }
+        }
+        assert_eq!(pitch_hint(&ground), -1);
+
+        // Sweet spot: bright smooth sky on top, textured ground lower down -> 0
+        let mut level = vec![0u8; W * H * 4];
+        fill_bg(&mut level, 180, 175, 165);
+        for y in 100..H {
+            for x in 0..W {
+                if ((x / 8) + (y / 8)) % 2 == 0 {
+                    set_px(&mut level, x, y, 50, 55, 60);
+                } else {
+                    set_px(&mut level, x, y, 90, 95, 105);
+                }
+            }
+        }
+        assert_eq!(pitch_hint(&level), 0);
     }
 }

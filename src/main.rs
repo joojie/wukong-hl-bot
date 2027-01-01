@@ -1,8 +1,12 @@
-mod eval;
 mod corridor;
+mod eval;
 mod io;
+mod map_nav;
 mod micro_vis;
+mod ocr;
+mod orbit;
 mod policy;
+mod scene;
 mod vision;
 
 use io::{Backend, Ctrl, SimBackend};
@@ -19,10 +23,18 @@ fn main() {
         eval::run_eval(POLICY_BYTES, verbose);
         return;
     }
+    if let Some(dir) = arg_val(&args, "--bench-vision") {
+        bench_vision(&dir);
+        return;
+    }
     let use_stdin = args.iter().any(|a| a == "--stdin");
+    let use_fhd = args.iter().any(|a| a == "--fhd");
+    let use_hd = !use_fhd && args.iter().any(|a| a == "--hd");
+    let observe = args.iter().any(|a| a == "--observe");
     let dry_run = !use_stdin && (args.iter().any(|a| a == "--dry-run") || !cfg!(windows));
     let trace_path = arg_val(&args, "--trace");
     let dump_path = arg_val(&args, "--dump-frame");
+    let test_pitch: Option<i32> = arg_val(&args, "--test-pitch").and_then(|s| s.parse().ok());
     let delay_s: u64 = arg_val(&args, "--delay").and_then(|s| s.parse().ok()).unwrap_or(0);
     let hz: u64 = arg_val(&args, "--hz").and_then(|s| s.parse().ok()).unwrap_or(60).max(1);
     let max_ticks: u64 = arg_val(&args, "--ticks").and_then(|s| s.parse().ok()).unwrap_or(if dry_run { 600 } else { u64::MAX });
@@ -44,7 +56,9 @@ fn main() {
     });
 
     let mut frame = vec![0u8; W * H * 4];
-    let (mut vis, mut mem) = (Vision::new(), Mem::default());
+    let mut frame_hd = vec![0u8; if use_hd { ocr::HD_W * ocr::HD_H * 4 } else { 0 }];
+    let mut frame_fhd = vec![0u8; if use_fhd { ocr::FHD_W * ocr::FHD_H * 4 } else { 0 }];
+    let (mut vis, mut mem, mut orb) = (Vision::new(), Mem::default(), orbit::OrbitController::new());
     let (mut paused, mut ticks, mut total_us, mut dmg_taken, mut dmg_dealt) = (false, 0u64, 0u128, 0.0f32, 0.0f32);
     let (mut prev_hp, mut prev_boss, mut acts) = (1.0f32, 1.0f32, [0u32; 19]);
     let (mut lat_ring, mut max_us, mut stale_frames) = ([0u32; 1024], 0u32, 0u32);
@@ -55,12 +69,16 @@ fn main() {
     let (mut map_seen, mut map_dumps) = (false, 0u32);
     let (mut esc_dumps, mut last_esc_dump) = (0u32, 0u64);
     let mut last_corridor_log = 0u64;
+    let mut map_zoomed_ms: Option<u64> = None;
+    let mut last_ui = ocr::UiReading::default();
+    let mut last_sc = scene::SceneReading::default();
     let (mut lowhp_dumps, mut last_lowhp_dump) = (0u32, 0u64);
     let (mut menu_dumps, mut last_menu_dump) = (0u32, 0u64);
     let (mut prompt_dumps, mut last_prompt_dump) = (0u32, 0u64);
 
-    eprintln!("wukong-bot | mode={} | policy={} B | {} Hz | delay={}s | F8=pause END=quit",
-        if dry_run { "dry-run" } else if use_stdin { "live-linux-uinput" } else { "live-win32" }, POLICY_BYTES, hz, delay_s);
+    eprintln!("wukong-bot | mode={} | res={} | policy={} B | {} Hz | delay={}s | F8=pause END=quit",
+        if observe { "observe-only (0 inputs)" } else if dry_run { "dry-run" } else if use_stdin { "live-linux-uinput" } else { "live-win32" },
+        if use_fhd { "1920x1080-FHD" } else if use_hd { "1280x720-HD" } else { "640x360" }, POLICY_BYTES, hz, delay_s);
 
     while ticks < max_ticks {
         match backend.poll() {
@@ -72,7 +90,15 @@ fn main() {
 
         let tick_start = Instant::now();
         let c0 = Instant::now();
-        backend.capture(&mut frame);
+        if use_fhd {
+            backend.capture(&mut frame_fhd);
+            downsample_3x3(&frame_fhd, &mut frame);
+        } else if use_hd {
+            backend.capture(&mut frame_hd);
+            downsample_2x2(&frame_hd, &mut frame);
+        } else {
+            backend.capture(&mut frame);
+        }
         let cap_ms = c0.elapsed().as_millis() as u64;
         if matches!(backend.poll(), Ctrl::Quit) { break; }
         if !armed {
@@ -85,19 +111,98 @@ fn main() {
             t0 = Instant::now();
         }
         let t_ms = if dry_run { ticks * (1000 / hz) } else { t0.elapsed().as_millis() as u64 };
+        if let Some(dy) = test_pitch {
+            if ticks == 10 { dump_ppm("/tmp/pitch_before.ppm", &frame); }
+            if ticks == 15 {
+                backend.pitch_step(dy);
+                eprintln!("[test_pitch] sent REL_Y dy={dy}");
+            }
+            if ticks == 45 {
+                dump_ppm("/tmp/pitch_after.ppm", &frame);
+                break;
+            }
+            ticks += 1;
+            continue;
+        }
         if ticks == 5 {
-            if let Some(p) = &dump_path { dump_ppm(p, &frame); }
+            if let Some(p) = &dump_path { dump_frame_active(p, &frame, &frame_hd, &frame_fhd, use_hd, use_fhd); }
         }
         let p0 = Instant::now();
-        let s = vis.extract(&frame);
+        let mut s = vis.extract(&frame);
+        let mut map_plan: Option<map_nav::MapPlan> = None;
+        if !dry_run && (ticks % 4 == 0 || orb.is_busy()) {
+            last_ui = if use_fhd {
+                ocr::read_screen_fhd(&frame_fhd)
+            } else if use_hd {
+                ocr::read_screen_hd(&frame_hd)
+            } else {
+                ocr::read_screen(&frame)
+            };
+            last_sc = if use_fhd {
+                scene::analyze_fhd(&frame_fhd)
+            } else if use_hd {
+                scene::analyze_hd(&frame_hd)
+            } else {
+                scene::analyze(&frame)
+            };
+            if last_ui.screen == ocr::UiScreen::MapChart {
+                if map_zoomed_ms.is_some_and(|zm| t_ms >= zm + 350) {
+                    map_plan = Some(if use_fhd {
+                        map_nav::plan_fhd(&frame_fhd)
+                    } else if use_hd {
+                        map_nav::plan_hd(&frame_hd)
+                    } else {
+                        map_nav::plan(&frame)
+                    });
+                }
+            }
+        }
+        if !dry_run {
+            // Feed zero-NN OCR screen/prompt accuracy directly into policy state (0 B in policy.rs).
+            s.menu = last_ui.screen == ocr::UiScreen::ShrineMenu;
+            if last_ui.screen == ocr::UiScreen::MapChart {
+                s.map_open = true;
+            }
+            match last_ui.prompt {
+                ocr::PromptKind::OfferIncense => { s.prompt = true; s.pl = true; }
+                ocr::PromptKind::Gather => { s.prompt = true; s.pl = false; }
+                ocr::PromptKind::Other | ocr::PromptKind::None => { s.prompt = false; s.pl = false; }
+            }
+            let mut best_s = 2usize;
+            for i in 0..5 {
+                if last_sc.sector_open[i] > last_sc.sector_open[best_s] { best_s = i; }
+            }
+            s.trail_dir = if last_sc.sector_open[best_s] >= last_sc.sector_open[2] + 30 {
+                if best_s < 2 { -1 } else if best_s > 2 { 1 } else { 0 }
+            } else {
+                0
+            };
+        }
         let mut zoom_map = false;
         if s.map_open && !map_seen {
             map_seen = true;
             map_dumps += 1;
-            if let Some(p) = &dump_path { dump_ppm(&format!("{p}.map{map_dumps}.ppm"), &frame); }
+            if let Some(p) = &dump_path { dump_frame_active(&format!("{p}.map{map_dumps}.ppm"), &frame, &frame_hd, &frame_fhd, use_hd, use_fhd); }
             zoom_map = true;
-        } else if !s.map_open { map_seen = false; }
-        let mut act = policy::step(s, t_ms, &mut mem);
+        } else if !s.map_open {
+            map_seen = false;
+            map_zoomed_ms = None;
+        }
+        let in_combat = s.boss_hp > 0.05 || s.threat > 0.25;
+        let orb_cmd = if !dry_run && !observe {
+            orb.update(t_ms, ticks, in_combat, s.world_flow, last_ui, last_sc, map_plan)
+        } else {
+            orbit::OrbitCmd::PassThrough
+        };
+        let mut act = match orb_cmd {
+            orbit::OrbitCmd::ForceInteract => Act::Interact,
+            orbit::OrbitCmd::OverrideIdle
+            | orbit::OrbitCmd::ClosePauseMenu
+            | orbit::OrbitCmd::StopAndWait
+            | orbit::OrbitCmd::YawStep(_)
+            | orbit::OrbitCmd::PitchStep(_) => Act::Idle,
+            orbit::OrbitCmd::PassThrough => policy::step(s, t_ms, &mut mem),
+        };
         let vp_us = p0.elapsed().as_micros().min(u32::MAX as u128) as u32;
         total_us += vp_us as u128;
         lat_ring[(ticks as usize) & 1023] = vp_us;
@@ -112,12 +217,12 @@ fn main() {
         if s.menu && ticks.saturating_sub(last_menu_dump) >= 120 {
             last_menu_dump = ticks;
             menu_dumps += 1;
-            if let Some(p) = &dump_path { dump_ppm(&format!("{p}.menu{menu_dumps}.ppm"), &frame); }
+            if let Some(p) = &dump_path { dump_frame_active(&format!("{p}.menu{menu_dumps}.ppm"), &frame, &frame_hd, &frame_fhd, use_hd, use_fhd); }
         }
         if s.hp > 0.03 && s.hp < 0.25 && ticks.saturating_sub(last_lowhp_dump) >= 120 {
             last_lowhp_dump = ticks;
             lowhp_dumps += 1;
-            if let Some(p) = &dump_path { dump_ppm(&format!("{p}.lowhp{lowhp_dumps}.ppm"), &frame); }
+            if let Some(p) = &dump_path { dump_frame_active(&format!("{p}.lowhp{lowhp_dumps}.ppm"), &frame, &frame_hd, &frame_fhd, use_hd, use_fhd); }
         }
         if s.prompt && ticks.saturating_sub(last_prompt_dump) >= 60 {
             last_prompt_dump = ticks;
@@ -126,19 +231,47 @@ fn main() {
                 let (cls, sc) = micro_vis::score_prompt_64x24(&frame, kx, ky);
                 eprintln!("[shadow_micro] tick={ticks} pred={} scores=[{:.1},{:.1},{:.1}] shrine={}", micro_vis::MICRO_CLASSES[cls], sc[0], sc[1], sc[2], s.pl as u8);
             }
-            if let Some(p) = &dump_path { dump_ppm(&format!("{p}.prompt{prompt_dumps}.ppm"), &frame); }
+            if let Some(p) = &dump_path { dump_frame_active(&format!("{p}.prompt{prompt_dumps}.ppm"), &frame, &frame_hd, &frame_fhd, use_hd, use_fhd); }
         }
         if matches!(act, Act::Left | Act::Right | Act::Back | Act::Jump | Act::Map) && ticks.saturating_sub(last_esc_dump) >= 60 {
             last_esc_dump = ticks;
             esc_dumps += 1;
-            if let Some(p) = &dump_path { dump_ppm(&format!("{p}.esc{esc_dumps}.ppm"), &frame); }
+            if let Some(p) = &dump_path { dump_frame_active(&format!("{p}.esc{esc_dumps}.ppm"), &frame, &frame_hd, &frame_fhd, use_hd, use_fhd); }
         }
-        backend.send(act);
-        if zoom_map { backend.map_zoom_center(); }
+        if observe {
+            if ticks > 0 && ticks % 1800 == 0 {
+                if let Some(p) = &dump_path { dump_ppm(&format!("{p}.t{ticks}.ppm"), &frame); }
+            }
+            if ticks % 180 == 0 {
+                let cv = corridor::scan(&frame);
+                eprintln!(
+                    "[observe] tick={ticks} hp={:.2} bhp={:.2} flow={:.2} cx={:.2} os={} ph={} hz={:?} map={} pr={} menu={} bot_act={act:?}",
+                    s.hp, s.boss_hp, s.world_flow, cv.center_x, corridor::open_score(cv), corridor::pitch_hint(&frame),
+                    cv.hazard, s.map_open as u8, s.prompt as u8, s.menu as u8
+                );
+            }
+        } else {
+            match orb_cmd {
+                orbit::OrbitCmd::StopAndWait => backend.stop_moving(),
+                orbit::OrbitCmd::ClosePauseMenu => backend.tap_esc(),
+                orbit::OrbitCmd::YawStep(dx) => backend.yaw_step(dx),
+                orbit::OrbitCmd::PitchStep(dy) => backend.pitch_step(dy),
+                orbit::OrbitCmd::OverrideIdle => {}
+                orbit::OrbitCmd::ForceInteract => {
+                    backend.stop_moving();
+                    backend.send(Act::Interact);
+                }
+                orbit::OrbitCmd::PassThrough => backend.send(act),
+            }
+            if zoom_map {
+                backend.map_zoom_center();
+                map_zoomed_ms = Some(t_ms);
+            }
+        }
         if ticks % 4 == 0 && (ticks % 240 == 0 || (matches!(act, Act::Left | Act::Right | Act::Jump | Act::Back) && ticks.saturating_sub(last_corridor_log) >= 60)) {
             last_corridor_log = ticks;
             let cv = corridor::scan(&frame);
-            eprintln!("[shadow_corridor] tick={ticks} v={} sw={} inl={} cx={:.2} slp={:.2} hz={:?}@{} sf={:?} act={act:?}", cv.valid as u8, cv.single_wall as u8, cv.inliers, cv.center_x, cv.slope, cv.hazard, cv.hazard_row, cv.surface);
+            eprintln!("[shadow_corridor] tick={ticks} v={} sw={} inl={} cx={:.2} slp={:.2} hz={:?}@{} sf={:?} os={} ph={} act={act:?}", cv.valid as u8, cv.single_wall as u8, cv.inliers, cv.center_x, cv.slope, cv.hazard, cv.hazard_row, cv.surface, corridor::open_score(cv), corridor::pitch_hint(&frame));
         }
 
         if ticks > 0 {
@@ -159,7 +292,7 @@ fn main() {
     }
 
     if ticks > 5 {
-        if let Some(p) = &dump_path { dump_ppm(&format!("{p}.end.ppm"), &frame); }
+        if let Some(p) = &dump_path { dump_frame_active(&format!("{p}.end.ppm"), &frame, &frame_hd, &frame_fhd, use_hd, use_fhd); }
     }
     let avg_us = total_us.checked_div(ticks as u128).unwrap_or(0);
     let lat_n = (ticks as usize).min(lat_ring.len());
@@ -184,20 +317,144 @@ fn percentiles(samples: &mut [u32]) -> (u32, u32) {
     (p50, p99)
 }
 
+fn load_ppm_bgra(path: &std::path::Path) -> Option<Vec<u8>> {
+    let data = fs::read(path).ok()?;
+    if !data.starts_with(b"P6") { return None; }
+    let mut i = 2usize;
+    let mut toks = [0usize; 3];
+    let mut tn = 0usize;
+    while tn < 3 && i < data.len() {
+        while i < data.len() && data[i].is_ascii_whitespace() { i += 1; }
+        if i < data.len() && data[i] == b'#' {
+            while i < data.len() && data[i] != b'\n' { i += 1; }
+            continue;
+        }
+        let s = i;
+        while i < data.len() && !data[i].is_ascii_whitespace() { i += 1; }
+        toks[tn] = std::str::from_utf8(&data[s..i]).ok()?.parse().ok()?;
+        tn += 1;
+    }
+    if tn < 3 || toks[0] != W || toks[1] != H || toks[2] != 255 { return None; }
+    if i < data.len() && data[i].is_ascii_whitespace() { i += 1; }
+    let rgb = &data[i..];
+    if rgb.len() < W * H * 3 { return None; }
+    let mut bgra = Vec::with_capacity(W * H * 4);
+    for px in rgb[..W * H * 3].chunks_exact(3) {
+        bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
+    }
+    Some(bgra)
+}
+
+fn bench_vision(dir: &str) {
+    let mut paths: Vec<std::path::PathBuf> = fs::read_dir(dir)
+        .expect("read bench dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ppm"))
+        .collect();
+    paths.sort();
+    let (mut n, mut ocr_us, mut scene_us, mut map_us, mut map_n) = (0u64, 0u128, 0u128, 0u128, 0u64);
+    for p in paths {
+        let Some(bgra) = load_ppm_bgra(&p) else { continue; };
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("?");
+        let t0 = Instant::now();
+        let ui = ocr::read_screen(&bgra);
+        let d_ocr = t0.elapsed().as_micros();
+        ocr_us += d_ocr;
+
+        if ui.screen == ocr::UiScreen::MapChart {
+            let t2 = Instant::now();
+            let mp = map_nav::plan(&bgra);
+            let d_map = t2.elapsed().as_micros();
+            map_us += d_map;
+            map_n += 1;
+            println!(
+                "{name:28} ui={:?} hash={:#018x} | MAP v={} pos=({},{}) hdg={}deg tgt={:?} turn={}deg dist={} shrines={} | ocr={}us map={}us",
+                ui.screen, ui.title_hash, mp.valid as u8, mp.player_x, mp.player_y, mp.heading_deg,
+                mp.target_kind, mp.target_turn_deg, mp.target_dist_px, mp.shrine_count, d_ocr, d_map
+            );
+        } else {
+            let t1 = Instant::now();
+            let sc = scene::analyze(&bgra);
+            let d_sc = t1.elapsed().as_micros();
+            scene_us += d_sc;
+            println!(
+                "{name:28} ui={:?} prompt={:?}({},{},sc={}) hash={:#018x} | SCENE luma={} blk={} hor={} best_x={:.2} sec={:?} shrine={}({:.2},c={}) exit={}({:.2}) | ocr={}us sc={}us",
+                ui.screen, ui.prompt, ui.prompt_x, ui.prompt_y, ui.prompt_score, ui.title_hash,
+                sc.avg_luma, sc.blocked_ahead as u8, sc.horizon_err, sc.best_path_x, sc.sector_open,
+                sc.shrine_visible as u8, sc.shrine_x, sc.shrine_conf, sc.cave_exit_visible as u8, sc.cave_exit_x,
+                d_ocr, d_sc
+            );
+        }
+        n += 1;
+    }
+    println!(
+        "=== BENCH SUMMARY: n={n} avg_ocr={}us avg_scene={}us avg_map={}us (maps={map_n}) ===",
+        ocr_us.checked_div(n as u128).unwrap_or(0),
+        scene_us.checked_div((n - map_n) as u128).unwrap_or(0),
+        map_us.checked_div(map_n as u128).unwrap_or(0),
+    );
+}
+
+fn downsample_2x2(hd: &[u8], lo: &mut [u8]) {
+    for y in 0..H {
+        let r0 = (y * 2) * ocr::HD_W * 4;
+        let r1 = (y * 2 + 1) * ocr::HD_W * 4;
+        let dst_row = y * W * 4;
+        for x in 0..W {
+            let s0 = r0 + x * 8;
+            let s1 = r1 + x * 8;
+            let d = dst_row + x * 4;
+            for c in 0..4 {
+                lo[d + c] = ((hd[s0 + c] as u16 + hd[s0 + 4 + c] as u16 + hd[s1 + c] as u16 + hd[s1 + 4 + c] as u16) >> 2) as u8;
+            }
+        }
+    }
+}
+
+fn downsample_3x3(fhd: &[u8], lo: &mut [u8]) {
+    for y in 0..H {
+        let r0 = (y * 3) * ocr::FHD_W * 4;
+        let r2 = (y * 3 + 2) * ocr::FHD_W * 4;
+        let dst_row = y * W * 4;
+        for x in 0..W {
+            let s0 = r0 + x * 12;
+            let s2 = r2 + x * 12;
+            let d = dst_row + x * 4;
+            for c in 0..4 {
+                lo[d + c] = ((fhd[s0 + c] as u16 + fhd[s0 + 8 + c] as u16 + fhd[s2 + c] as u16 + fhd[s2 + 8 + c] as u16) >> 2) as u8;
+            }
+        }
+    }
+}
+
+fn dump_frame_active(path: &str, lo: &[u8], hd: &[u8], fhd: &[u8], use_hd: bool, use_fhd: bool) {
+    if use_fhd && fhd.len() >= ocr::FHD_W * ocr::FHD_H * 4 {
+        dump_ppm_wh(path, fhd, ocr::FHD_W, ocr::FHD_H);
+    } else if use_hd && hd.len() >= ocr::HD_W * ocr::HD_H * 4 {
+        dump_ppm_wh(path, hd, ocr::HD_W, ocr::HD_H);
+    } else {
+        dump_ppm_wh(path, lo, W, H);
+    }
+}
+
 fn dump_ppm(path: &str, bgra: &[u8]) {
+    dump_ppm_wh(path, bgra, W, H);
+}
+
+fn dump_ppm_wh(path: &str, bgra: &[u8], w: usize, h: usize) {
     let mut f = fs::File::create(path).expect("create dump frame");
-    write!(f, "P6\n{W} {H}\n255\n").ok();
+    write!(f, "P6\n{w} {h}\n255\n").ok();
     let (mut min_l, mut max_l, mut sum_l) = (255u32, 0u32, 0u64);
-    let mut rgb = Vec::with_capacity(W * H * 3);
-    for px in bgra.chunks_exact(4) {
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for px in bgra[..w * h * 4].chunks_exact(4) {
         let (b, g, r) = (px[0], px[1], px[2]);
         let l = (r as u32 + g as u32 + b as u32) / 3;
         min_l = min_l.min(l); max_l = max_l.max(l); sum_l += l as u64;
         rgb.extend_from_slice(&[r, g, b]);
     }
     f.write_all(&rgb).ok();
-    let avg_l = sum_l / (W * H) as u64;
-    eprintln!("dumped frame -> {path} (luma min={min_l} avg={avg_l} max={max_l})");
+    let avg_l = sum_l / (w * h) as u64;
+    eprintln!("dumped frame -> {path} ({w}x{h} luma min={min_l} avg={avg_l} max={max_l})");
 }
 
 #[cfg(test)]
@@ -777,7 +1034,9 @@ mod tests {
         let calm = vision::State { hp: 0.30, stamina: 1.0, no_mana: true, gourd: true, ..Default::default() };
         assert_ne!(policy::step(calm, 300, &mut m), policy::Act::Heal,
             "must wait for the dodge roll before pressing Heal");
-        assert_eq!(policy::step(calm, 600, &mut m), policy::Act::Heal,
+        assert_ne!(policy::step(calm, 600, &mut m), policy::Act::Heal,
+            "ep278: the 600 ms press right after a roll was swallowed; wait past it");
+        assert_eq!(policy::step(calm, 900, &mut m), policy::Act::Heal,
             "should press Heal once the roll is over");
         let mut m = Mem::default();
         let empty = vision::State { hp: 0.30, stamina: 1.0, threat: 0.45, no_mana: true, gourd: false, ..Default::default() };
@@ -879,6 +1138,22 @@ mod tests {
             if policy::step(calm, t, &mut m) != policy::Act::Idle { moved = true; break; }
         }
         assert!(moved, "after the ~4 s settle the bot must resume moving");
+    }
+
+    #[test]
+    fn shrine_prompt_settle_ignores_threat_until_the_offering_finishes() {
+        // ep273: after pressing E on a long "Offer Incense" prompt, a threat blip at
+        // +0.55 s re-engaged combat and Cloud cancelled the ~3.5 s offering. The
+        // threat must stay blind for the whole 4 s shrine settle so the menu can open.
+        let mut m = Mem::default();
+        let prompt = vision::State { hp: 1.0, stamina: 1.0, prompt: true, pl: true, threat: 0.05, ..Default::default() };
+        assert_eq!(policy::step(prompt, 0, &mut m), policy::Act::Interact);
+        let pressure = vision::State { hp: 1.0, stamina: 1.0, prompt: false, pl: true, threat: 0.60, ..Default::default() };
+        assert_eq!(policy::step(pressure, 600, &mut m), policy::Act::Idle,
+            "the bot must not Cloud/Dodge away and cancel the shrine offering");
+        assert_eq!(policy::step(pressure, 3400, &mut m), policy::Act::Idle);
+        assert_eq!(policy::step(pressure, 4100, &mut m), policy::Act::Dodge,
+            "after the settle the threat must be answered again");
     }
 
     #[test]

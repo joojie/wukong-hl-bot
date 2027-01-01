@@ -121,7 +121,12 @@ impl Vision {
                 && g.saturating_sub(b) < 12
         };
         let mut hp_raw = if hud_ok {
-            bar_fill(bgra, 0.110, 0.279, 0.918, |r, g, b| is_white(r, g, b) || is_pink(r, g, b))
+            // ep275: the game paints a saturated-red damage-lag segment to the right of the
+            // light-pink current HP after a hit (lowhp1: 4 px light pink + 21 px red 172/82/76).
+            // Counting it reported 0.257 while the real bar was ~0.04, so the critical heal
+            // never started and the bot died. The current HP is the light pink (g >= 140 in
+            // every saved low-HP frame); the lag red has g <= 82. Require g > 120 for the fill.
+            bar_fill(bgra, 0.110, 0.279, 0.918, |r, g, b| is_white(r, g, b) || (is_pink(r, g, b) && g > 120))
         } else {
             0.0
         };
@@ -140,7 +145,13 @@ impl Vision {
             self.hp_cand = hp_raw;
             self.hp_n = 1;
         }
-        if self.hp_n >= 3 { self.hp_hold = hp_raw; }
+        // ep276: during the critical fight the low-HP bar blinks (the light-pink current
+        // segment disappears for ~0.1-0.2 s while the HUD panel/stamina stays visible), so
+        // the raw fill reads 0.0 and the 3-tick filter dropped hp to 0, disabling the heal
+        // branch (0.156 <-> 0.000 for the whole 1.5 s before death). Hold the last HP
+        // through a brief 0 while the HUD is up; a sustained hide/death still reports 0.
+        let stable = if hp_raw == 0.0 && hud_ok && self.hp_hold > 0.05 { 8 } else { 3 };
+        if self.hp_n >= stable { self.hp_hold = hp_raw; }
         let hp = self.hp_hold;
         let stamina = if hud_ok {
             bar_fill(bgra, 0.110, 0.279, 0.947, |r, g, b| {
@@ -683,8 +694,8 @@ fn has_menu(bgra: &[u8]) -> bool {
     // A real context menu has a solid white title/selection band on a dark dimmed panel
     // (real reference ~92% dark; false bright wood interiors were 65-73% dark).
     // The band must be contiguous: real Rest menus run 52-57 samples wide; the ep132
-    // bright-rock false positive peaked at 24, so text/bright fragments alone must fail.
-    white >= 150 && rows >= 4 && maxrow >= 20 && maxrun >= 35 && dark * 5 >= tot * 4
+    // bright-rock false positive peaked at 24 and ep257 sunlit cliff/sky at 36.
+    white >= 150 && rows >= 4 && maxrow >= 20 && maxrun >= 42 && dark * 5 >= tot * 4
 }
 
 /// The white liquid area of the gourd HUD icon shows remaining sip charges.
@@ -772,7 +783,9 @@ fn map_scan(bgra: &[u8], hud_ok: bool) -> (bool, u8, bool) {
     let top_dark = (100..540).step_by(10).filter(|&x| lsum(x, 18) < 150).count();
     let bot_dark = (440..620).step_by(8).filter(|&x| lsum(x, 348) < 180).count();
     // Dense parchment coverage (16x9 grid over the chart interior): a real Journeyer's Chart
-    // is ~78-86% warm parchment, while sunlit-rock gameplay frames during HUD fade-in are ~33-38%.
+    // is ~72-88% warm parchment (104-126/144 across saved maps), while sunlit-rock gameplay
+    // frames during HUD fade-in are ~33-38%. ep274 map6 (HUD-hidden map-close tail, warm=90/144,
+    // top=40, bot=14) false-fired at the old >=90 bound; 100 keeps every real chart with margin.
     let mut warm = 0u8;
     for gy in 0..9 {
         for gx in 0..16 {
@@ -784,7 +797,7 @@ fn map_scan(bgra: &[u8], hud_ok: bool) -> (bool, u8, bool) {
     // ep154 failed maps had bot_dark 6-7 while top_dark/warm were high. Keep a
     // small bottom-dark requirement (bright-bottom scenes have ~0) but do not
     // require the old dark border (>=10).
-    let open = top_dark >= 28 && bot_dark >= 4 && warm >= 90;
+    let open = top_dark >= 28 && bot_dark >= 4 && warm >= 100;
 
     // Player arrowhead heading first (used to break near-tie road directions toward the
     // current heading so the chosen road does not flip between two equally bright directions).
@@ -1056,6 +1069,36 @@ mod tests {
         let parchment = make(135, 100, 67);
         assert!(map_scan(&parchment, false).0, "parchment chart with no HUD should trigger map_open");
         assert!(!map_scan(&parchment, true).0, "hud_ok=true must suppress map_open");
+    }
+
+    #[test]
+    fn map_scan_rejects_hud_hidden_rock_frame_at_the_old_warm_threshold() {
+        // ep274 map6: during the HUD-hidden map-close tail a sunlit rock/branch frame
+        // passed the old warm>=90 bound (warm=90/144, top=40, bot=14) and false-fired
+        // map_open, making the bot send a spurious Heavy. Real charts measured 104..126.
+        let mut buf = vec![0u8; W * H * 4];
+        for y in 0..H {
+            for x in 0..W {
+                let dark = y <= 30 || y >= 338;
+                let (r, g, b) = if dark { (15, 15, 15) } else { (135, 100, 67) };
+                let i = (y * W + x) * 4;
+                buf[i] = b; buf[i + 1] = g; buf[i + 2] = r; buf[i + 3] = 255;
+            }
+        }
+        // Dim 54 of the 144 chart-grid samples (rock/branch shadow field) -> warm=90.
+        for gy in 0..9 { for gx in 0..6 {
+            let (x, y) = (64 + gx * 32, 56 + gy * 28);
+            let i = (y * W + x) * 4;
+            buf[i] = 30; buf[i + 1] = 25; buf[i + 2] = 20;
+        }}
+        assert!(!map_scan(&buf, false).0, "HUD-hidden gameplay frame at warm=90 must not open the map");
+        // A real chart keeps >=100 warm samples.
+        for gy in 0..9 { for gx in 0..6 {
+            let (x, y) = (64 + gx * 32, 56 + gy * 28);
+            let i = (y * W + x) * 4;
+            buf[i] = 67; buf[i + 1] = 100; buf[i + 2] = 135;
+        }}
+        assert!(map_scan(&buf, false).0, "the dense parchment chart must still open the map");
     }
 
     #[test]
@@ -1529,6 +1572,32 @@ mod tests {
     }
 
     #[test]
+    fn low_hp_fill_excludes_the_red_damage_lag_segment() {
+        // ep275 lowhp1: the HP bar showed ~4 px of light-pink current HP followed by
+        // a 21 px saturated-red damage-lag segment (172/82/76). Counting the red as HP
+        // reported 0.257 when the real bar was ~0.04, so the critical heal never fired.
+        let mut buf = vec![20u8; W * H * 4];
+        let hy = (0.918 * (H - 1) as f32) as usize;
+        let sx = (0.110 * (W - 1) as f32) as usize;
+        let ex = (0.279 * (W - 1) as f32) as usize;
+        let cur = ((ex - sx) as f32 * 0.10) as usize;
+        let lag = ((ex - sx) as f32 * 0.15) as usize;
+        for x in sx..sx + cur {
+            let i = (hy * W + x) * 4;
+            buf[i] = 177; buf[i + 1] = 180; buf[i + 2] = 210; buf[i + 3] = 255; // light pink
+        }
+        for x in sx + cur..sx + cur + lag {
+            let i = (hy * W + x) * 4;
+            buf[i] = 76; buf[i + 1] = 82; buf[i + 2] = 172; buf[i + 3] = 255; // red lag
+        }
+        let mut v = Vision::new();
+        let mut s = State::default();
+        for _ in 0..5 { s = v.extract(&buf); }
+        assert!((s.hp - 0.10).abs() < 0.05, "HP fill must count only the light-pink current segment, got {}", s.hp);
+        assert!(s.hp < 0.20, "the red damage-lag segment must not be counted as remaining HP, got {}", s.hp);
+    }
+
+    #[test]
     fn hud_hidden_sunlit_wood_is_not_phantom_low_hp() {
         // ep164: out of combat the game auto-hides the HUD; the scene was sunlit
         // wood. hud_ok stayed true (the row-166 separator was dark wood) and the
@@ -1616,6 +1685,31 @@ mod tests {
         let low = mk(0.30);
         for _ in 0..4 { s = v.extract(&low); }
         assert!((s.hp - 0.30).abs() < 0.05, "sustained hp drop must be accepted, got {}", s.hp);
+    }
+
+    #[test]
+    fn brief_low_hp_bar_blinks_do_not_report_zero_hp() {
+        // ep276: the low-HP bar blinked off for 0.1-0.2 s while stamina stayed visible;
+        // the 3-tick filter dropped hp to 0 and the heal branch could not fire (death).
+        let mut bar = vec![20u8; W * H * 4];
+        let hy = (0.918 * (H - 1) as f32) as usize;
+        let sx = (0.110 * (W - 1) as f32) as usize;
+        let ex = (0.279 * (W - 1) as f32) as usize;
+        let n = ((ex - sx) as f32 * 0.156) as usize;
+        for x in sx..sx + n {
+            let i = (hy * W + x) * 4;
+            bar[i] = 177; bar[i + 1] = 180; bar[i + 2] = 210; bar[i + 3] = 255; // light pink
+        }
+        let blank = vec![20u8; W * H * 4];
+        let mut v = Vision::new();
+        let mut s = State::default();
+        for _ in 0..5 { s = v.extract(&bar); }
+        assert!((s.hp - 0.156).abs() < 0.06, "primed low hp must read ~0.156, got {}", s.hp);
+        for _ in 0..5 { s = v.extract(&blank); }
+        assert!(s.hp > 0.10, "a brief low-HP bar blink must not report zero hp, got {}", s.hp);
+        for _ in 0..5 { s = v.extract(&bar); }
+        for _ in 0..10 { s = v.extract(&blank); }
+        assert_eq!(s.hp, 0.0, "a sustained HUD hide must still report zero hp, got {}", s.hp);
     }
 
     #[test]
