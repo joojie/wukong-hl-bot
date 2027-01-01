@@ -2,13 +2,13 @@
 
 > **Work in progress.** A live, pure-Rust **Heuristic Learning (HL)** bot with **zero neural networks**, **zero runtime LLM tokens**, and **zero external crate dependencies** (`Cargo.toml` uses only `std` + direct OS FFI).
 
-Current reflex policy size (`src/policy.rs`): **`4,994 bytes`** (still under 5 KB after **137 HL iterations / 220 live episodes**!).
+Current reflex policy size (`src/policy.rs`): **`4,988 bytes`** (still under 5 KB after **144+ HL iterations / 274 live episodes**!).
 
 ---
 
 ## Why This Exists
 
-Inspired by Jiayi Weng's (`@Trinkle23897`) **Heuristic Learning** (*"Beating Neural Nets with Code"*), Jiahui Lei's (`@JiahuiLei1998`) real-world [`Heuristic-Mimic`](https://github.com/JiahuiLei/Heuristic-Mimic), [`sqc-cyh/SwiftVO`](https://github.com/sqc-cyh/SwiftVO), and Miles Cranmer's (`@MilesCranmer`) 154-byte zero-NN spectral vision classifier: instead of training a neural network on pixels, a coding agent runs a closed feedback loop directly in **program space** — observing live combat/navigation trajectories (`run.csv`), diagnosing real failures, and iteratively editing a tiny deterministic policy (`src/policy.rs`).
+Inspired by Jiayi Weng's (`@Trinkle23897`) **Heuristic Learning** (*"Beating Neural Nets with Code"*), Jiahui Lei's (`@JiahuiLei1998`) real-world [`Heuristic-Mimic`](https://github.com/JiahuiLei/Heuristic-Mimic), [`sqc-cyh/SwiftVO`](https://github.com/sqc-cyh/SwiftVO), [`missionhub-oss/zllm`](https://github.com/missionhub-oss/zllm/tree/main/demos/gait), and Miles Cranmer's (`@MilesCranmer`) 154-byte zero-NN spectral vision classifier: instead of training a neural network on pixels, a coding agent runs a closed feedback loop directly in **program space** — observing live combat/navigation trajectories (`run.csv`), diagnosing real failures, and iteratively editing a tiny deterministic policy (`src/policy.rs`).
 
 > *"Seen this way, a reflex might just be a cache for intelligence."*
 
@@ -18,14 +18,19 @@ Inspired by Jiayi Weng's (`@Trinkle23897`) **Heuristic Learning** (*"Beating Neu
 
 | File | Role |
 |---|---|
-| `src/policy.rs` | **The evolvable reflex program** (`step(obs, t_ms, mem) -> Act`, **`4,994 B`**). Byte count is compiled in via `include_bytes!` and printed on every run. |
-| `src/vision.rs` | Zero-allocation `640×360` BGRA perception: `hud_ok` (sunlit-rock tolerant), HP white/red-low, Stamina, blue Mana probe (`no_mana`), calibrated Focus pips, floating crimson enemy HP bars, elevated `top_lock` break, SwiftVO green-channel upper/lower strip optical flow, `[E]` prompt, loot dot, 3-lane trail compass, and 3-scan debounced Journeyer's Chart 8-ray scan. |
-| `src/io.rs` | Native Linux `uinput` + `--stdin` PipeWire backend (`Act::Back`, continuous non-blocking `Shift+W` sprint), Win32 FFI, and synthetic `SimBackend` for `--dry-run`. |
-| `src/main.rs` | Fixed-rate loop, `p50/p99/max` latency ring buffer, stale-frame guard, `--delay`, `--dump-frame`, `--trace`, and `--eval` entrypoint. |
-| `src/eval.rs` | Frozen 128-seed offline HL arena (`combat`, `loot`, `trail`, `perturb`) running in ~4 ms for human-free iteration. |
-| `scripts/pw_capture.py` | KDE Wayland / PipeWire screen-capture bridge streaming `640×360` BGRA frames to `stdin` (caches portal restore token in `/tmp/wukong_pw_token`). |
-| `scripts/hl_loop.sh` / `scripts/live_run.sh` | Hands-free multi-episode live runner and quick single-run helper. |
-| `docs/` | HL architecture notes (`HEURISTIC_MIMIC_NOTES.md`, `PATH_NAV_NOTES.md`, `HL_AUTOLOOP.md`, `REFERENCES.md`). |
+| `src/policy.rs` | **The evolvable reflex program** (`step(obs, t_ms, mem) -> Act`, **`4,988 B`**). Byte count is compiled in via `include_bytes!` and printed on every run. |
+| `src/vision.rs` | Zero-allocation BGRA HUD/combat perception (`640×360` base + **`1280×720` HD** / **`1920×1080` FHD `--fhd`** capture pyramid). |
+| `src/corridor.rs` | Zephyr-style RANSAC trail centerline, `Hazard::Wall` / stair-aware hazard check, Monarch `open_score` + `pitch_hint` (`REL_Y`). |
+| `src/scene.rs` | 3D scene depth/shrine beacon detector + Stanley-style underfoot road & horizontal stair-tread scoring (`road_servo`, `shrine_servo`). |
+| `src/map_nav.rs` | 2D BFS Journeyer's Chart pathfinder (forward frontier, skip-shrine-behind BFS, lock turn). |
+| `src/orbit.rs` | Human-style **Pause → Level → 360° Orbit → Commit** active camera scanner. |
+| `src/ocr.rs` | Standalone zero-NN UI/shrine/prompt OCR (`scripts/extract_ocr_templates.py`). |
+| `src/micro_vis.rs` | 108 B `64×24` zero-NN Cranmer-style spectral ridge scorer (`e_shrine` / prompt verification). |
+| `src/io.rs` | Native Linux `uinput` + `--stdin` PipeWire backend (`pan_x`, `pan_y`, strafe-heal, `Act::Back`), Win32 FFI, and `SimBackend`. |
+| `src/main.rs` | Fixed-rate loop, `p50/p99/max` latency ring buffer, stale-frame guard, `--fhd`, `--observe`, `--trace`, and `--eval`. |
+| `src/eval.rs` | Frozen 128-seed offline HL arena (`combat`, `loot`, `trail`, `perturb`) running in ~4 ms. |
+| `scripts/` | `pw_capture.py`, `hl_loop.sh`, `live_run.sh`, `fit_micro_vis.py`, `extract_ocr_templates.py`. |
+| `docs/` | `HEURISTIC_MIMIC_NOTES.md`, `PATH_NAV_NOTES.md`, `HL_AUTOLOOP.md`, `MICRO_VISION_DESIGN.md`, `ZEPHYR_CAMERA_NOTES.md`, `MONARCH_ACTIVE_VISION.md`, `REFERENCES.md`. |
 
 ---
 
@@ -125,11 +130,24 @@ Our current workaround in progress is **macro navigation via the in-game map (Jo
 
 ---
 
+## Part 5 — Timestamped Field Update (`2027-01-01 12:35 PST`, `ep274` / **112/112 tests**)
+
+- **Scale:** **46 new commits** (`ep221–ep274`), **`src/policy.rs` still `4,988 bytes`** (under 5 KB!), and **112/112 unit tests passing**.
+- **Monarch active vision (`ep249–ep264`):** Live symmetric **`+10° / -20°` active micro-glance** steering (`open_score` + `60°` pivot on WALLED) and bounded **`REL_Y` horizon pitch** (`[-3, +3]`, decoupled after glances/map).
+- **108 B micro-vision & combat hardening (`HL #138–#144`):** `src/micro_vis.rs` (`89.7%` i8 CV on real prompts), damage-lag-excluded HP fill (`g > 120`), `800 ms` post-Dodge heal gate, and threat-spike engage (`> 0.40`).
+- **Vision Overhaul Stage 1–2 (`ep265–ep274`):**
+  - Native **`1280×720` HD** & **`1920×1080` FHD (`--fhd`)** capture pyramid (`scripts/pw_capture.py`).
+  - Standalone zero-NN **OCR** (`src/ocr.rs`), **2D BFS map pathfinder** (`src/map_nav.rs`, skip-shrine-behind BFS), and **Pause → Level → 360° Orbit → Commit** (`src/orbit.rs`).
+  - **Stanley-style underfoot road + horizontal stair-tread** scene scoring (`src/scene.rs`), stair-aware `corridor.rs` hazard check, sunlit sandstone strata cliff penalty, red-orange brazier veto, and `12 s` post-rest shrine departure.
+
+---
+
 ## References & Credits
 
 - **Heuristic Learning paradigm:** Jiayi Weng (`@Trinkle23897`) — [*Beating Neural Nets with Code*](https://trinkle23897.github.io/beating-neural-nets/)
 - **Real-world HL runtime patterns:** Jiahui Lei (`@JiahuiLei1998`) — [`JiahuiLei/Heuristic-Mimic`](https://github.com/JiahuiLei/Heuristic-Mimic)
 - **Monocular visual odometry (green-channel upper/lower strip flow):** [`sqc-cyh/SwiftVO`](https://github.com/sqc-cyh/SwiftVO)
+- **Pure-CPU Zephyr head-camera corridor/hazard vision:** [`missionhub-oss/zllm`](https://github.com/missionhub-oss/zllm/tree/main/demos/gait)
 - **Navigation & retreat heuristics:** [`koriyoshi2041/heuristic-learning-experiments`](https://github.com/koriyoshi2041/heuristic-learning-experiments)
 - **Micro zero-NN spectral vision (`X * ∇∇X` + cosine basis + linear weights):** Miles Cranmer (`@MilesCranmer`, 154-byte MNIST classifier)
-- **Original contribution here:** Pure-Rust, zero-dependency, zero-NN live screen-capture & input bot (`640×360` PipeWire/`uinput` + Win32) combining SwiftVO-style optical flow, combat reflexes, loot grabbing, 3-lane trail steering, and Journeyer's Chart 8-ray navigation in **`4,994 B`** of `policy.rs`.
+- **Original contribution here:** Pure-Rust, zero-dependency, zero-NN live screen-capture & input bot (`640×360` / `720p` / `1080p` PipeWire/`uinput` + Win32) combining SwiftVO-style optical flow, Zephyr corridor RANSAC, Monarch active glance/pitch, zero-NN OCR, 2D BFS map pathfinding, and 360° active orbit in **`4,988 B`** of `policy.rs`.
