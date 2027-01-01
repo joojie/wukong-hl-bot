@@ -209,14 +209,14 @@ pub mod win {
                 Act::Lock => click(0x0020, 0x0040), // middle click
                 Act::Sweep => pan_x(960),
                 Act::Fwd => hold_key(0x57, 220), // W
-                Act::Interact => tap_key(0x45),  // E
-                Act::AimL => pan_x(-100),
-                Act::AimR => pan_x(100),
+                Act::Interact => { hold_key(0x53, 80); hold_key(0x45, 50); } // brake S, then E
+                Act::AimL => pan_x(-180),
+                Act::AimR => pan_x(180),
                 Act::Sprint => hold_chord(0xA0, 0x57, 320), // LShift + W
-                Act::Left => hold_key(0x41, 500),           // A
-                Act::Right => hold_key(0x44, 420),          // D
-                Act::Jump => hold_chord(0x57, 0x4D, 260),   // W + M
-                Act::Map => tap_key(0x09),                  // Tab
+                Act::Left => { hold_key(0x41, 480); pan_x(-480); }  // A + -45deg
+                Act::Right => { hold_key(0x44, 480); pan_x(480); }  // D + +45deg
+                Act::Jump => hold_chord(0x57, 0x4D, 360),   // W + M
+                Act::Map => { thread::sleep(Duration::from_millis(140)); hold_key(0x09, 80); } // Tab
                 Act::Back => { hold_key(0x53, 750); pan_x(1280); } // S + 120deg
             }
         }
@@ -236,24 +236,28 @@ pub mod win {
         let mut inp = Input { kind: INPUT_MOUSE, pad: 0, data: [0; 4] };
         inp.data[1] = (down as u64) << 32;
         unsafe { SendInput(1, &inp, size_of::<Input>() as i32); }
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::thread::sleep(std::time::Duration::from_millis(50));
         inp.data[1] = (up as u64) << 32;
         unsafe { SendInput(1, &inp, size_of::<Input>() as i32); }
     }
 
     fn pan_x(dx: i32) {
-        let step = dx / 16;
+        // Keep each relative-mouse event >= 30 counts: the 180-count AimL/AimR was
+        // split into 16 steps of 11, which the game largely ignored (live ep185
+        // dot_x moved only 0.04 per AimL while the 30-count side turns work).
+        let n = (dx.unsigned_abs() / 30).clamp(1, 16);
+        let step = dx / n as i32;
         let mut inp = Input { kind: INPUT_MOUSE, pad: 0, data: [0; 4] };
         inp.data[0] = (step as u32) as u64;
         inp.data[1] = (MOUSEEVENTF_MOVE as u64) << 32;
-        for _ in 0..16 {
+        for _ in 0..n {
             unsafe { SendInput(1, &inp, size_of::<Input>() as i32); }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
 
     fn tap_key(vk: u16) {
-        hold_key(vk, 15);
+        hold_key(vk, 50);
     }
 
     fn hold_key(vk: u16, ms: u64) {
@@ -401,7 +405,14 @@ pub mod linux {
         }
 
         fn tap(&mut self, code: u16) {
-            self.hold(code, 15);
+            // Quick actions used to be pressed for only 15 ms, shorter than one
+            // 60 Hz input poll: the game could miss the whole press. ep168 pressed
+            // Interact at a genuine [E] Offer Incense prompt and the menu never
+            // opened; ep158's failed heals left HP and the gourd unchanged (no hit,
+            // no sip), matching dropped presses. The reliably working Map holds Tab
+            // for 80 ms. 50 ms (3 frames) makes E/R/1/2/button taps reliably sampled
+            // while staying a normal tap (no hold behavior).
+            self.hold(code, 50);
         }
 
         fn hold(&mut self, code: u16, ms: u64) {
@@ -436,8 +447,12 @@ pub mod linux {
         }
 
         fn pan_x(&mut self, dx: i32) {
-            let step = dx / 16;
-            for _ in 0..16 {
+            // ep185: a 180-count AimL split into 16 steps of 11 barely moved the
+            // camera (dot_x 0.04 per AimL) while the 30-count side turns worked;
+            // keep each event >= 30 counts, keeping the total dx the same.
+            let n = (dx.unsigned_abs() / 30).clamp(1, 16);
+            let step = dx / n as i32;
+            for _ in 0..n {
                 self.emit(EV_REL, REL_X, step);
                 self.emit(EV_SYN, SYN_REPORT, 0);
                 thread::sleep(Duration::from_millis(2));
@@ -460,7 +475,7 @@ pub mod linux {
         }
 
         fn send(&mut self, act: Act) {
-            if !matches!(act, Act::Idle | Act::Sprint) {
+            if !matches!(act, Act::Idle | Act::Sprint | Act::Jump | Act::AimL | Act::AimR) {
                 self.set_sprint(false);
             }
             match act {
@@ -474,14 +489,22 @@ pub mod linux {
                 Act::Lock => self.tap(BTN_MIDDLE),
                 Act::Sweep => self.pan_x(960),
                 Act::Fwd => self.hold(KEY_W, 220),
-                Act::Interact => self.tap(KEY_E),
-                Act::AimL => self.pan_x(-100),
-                Act::AimR => self.pan_x(100),
+                Act::Interact => {
+                    // ep168/ep173: the bot pressed E at a genuine [E] Offer Incense
+                    // Keeper's Shrine prompt while sprinting past; the prompt vanished
+                    // 70-135 ms later and the Rest menu never opened. The top of send()
+                    // already released W+Shift; tap S briefly to kill the forward
+                    // momentum so the character stays in the prompt range, then press E.
+                    self.hold(KEY_S, 80);
+                    self.hold(KEY_E, 50);
+                }
+                Act::AimL => self.pan_x(-180),
+                Act::AimR => self.pan_x(180),
                 Act::Sprint => self.set_sprint(true),
-                Act::Left => self.hold(KEY_A, 500),
-                Act::Right => self.hold(KEY_D, 420),
-                Act::Jump => self.hold_chord(KEY_W, KEY_M, 260),
-                Act::Map => self.tap(KEY_TAB),
+                Act::Left => { self.hold(KEY_A, 480); self.pan_x(-480); }
+                Act::Right => { self.hold(KEY_D, 480); self.pan_x(480); }
+                Act::Jump => if self.sprinting { self.tap(KEY_M); } else { self.hold_chord(KEY_W, KEY_M, 360); }
+                Act::Map => { thread::sleep(Duration::from_millis(140)); self.hold(KEY_TAB, 80); }
                 Act::Back => { self.hold(KEY_S, 750); self.pan_x(1280); }
             }
         }
