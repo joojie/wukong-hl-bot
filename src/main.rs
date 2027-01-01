@@ -1,5 +1,6 @@
 mod eval;
 mod io;
+mod micro_vis;
 mod policy;
 mod vision;
 
@@ -87,10 +88,12 @@ fn main() {
         }
         let p0 = Instant::now();
         let s = vis.extract(&frame);
+        let mut zoom_map = false;
         if s.map_open && !map_seen {
             map_seen = true;
             map_dumps += 1;
             if let Some(p) = &dump_path { dump_ppm(&format!("{p}.map{map_dumps}.ppm"), &frame); }
+            zoom_map = true;
         } else if !s.map_open { map_seen = false; }
         let mut act = policy::step(s, t_ms, &mut mem);
         let vp_us = p0.elapsed().as_micros().min(u32::MAX as u128) as u32;
@@ -117,6 +120,10 @@ fn main() {
         if s.prompt && ticks.saturating_sub(last_prompt_dump) >= 60 {
             last_prompt_dump = ticks;
             prompt_dumps += 1;
+            if let Some((kx, ky)) = micro_vis::find_prompt_keycap(&frame) {
+                let (cls, sc) = micro_vis::score_prompt_64x24(&frame, kx, ky);
+                eprintln!("[shadow_micro] tick={ticks} pred={} scores=[{:.1},{:.1},{:.1}] shrine={}", micro_vis::MICRO_CLASSES[cls], sc[0], sc[1], sc[2], s.pl as u8);
+            }
             if let Some(p) = &dump_path { dump_ppm(&format!("{p}.prompt{prompt_dumps}.ppm"), &frame); }
         }
         if matches!(act, Act::Left | Act::Right | Act::Back | Act::Jump | Act::Map) && ticks.saturating_sub(last_esc_dump) >= 60 {
@@ -125,6 +132,7 @@ fn main() {
             if let Some(p) = &dump_path { dump_ppm(&format!("{p}.esc{esc_dumps}.ppm"), &frame); }
         }
         backend.send(act);
+        if zoom_map { backend.map_zoom_center(); }
 
         if ticks > 0 {
             if prev_hp > 0.05 && s.hp > 0.05 && s.hp < prev_hp { dmg_taken += prev_hp - s.hp; }

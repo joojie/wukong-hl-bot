@@ -9,6 +9,8 @@ pub trait Backend {
     fn capture(&mut self, bgra: &mut [u8]);
     fn send(&mut self, act: Act);
     fn poll(&mut self) -> Ctrl;
+    /// Full-zoom then center the Journeyer's Chart (only called when map is confirmed open).
+    fn map_zoom_center(&mut self) {}
 }
 
 /// Synthetic boss-fight renderer for --dry-run and non-Windows verification.
@@ -301,6 +303,7 @@ pub mod linux {
     const SYN_REPORT: u16 = 0x00;
     const REL_X: u16 = 0x00;
     const REL_Y: u16 = 0x01;
+    const REL_WHEEL: u16 = 0x08;
 
     const KEY_1: u16 = 2;
     const KEY_2: u16 = 3;
@@ -359,6 +362,7 @@ pub mod linux {
         stdin: io::Stdin,
         eof: bool,
         sprinting: bool,
+        heal_side: bool,
     }
 
     impl LinuxBackend {
@@ -374,7 +378,7 @@ pub mod linux {
                 for code in [KEY_1, KEY_2, KEY_TAB, KEY_W, KEY_A, KEY_S, KEY_D, KEY_E, KEY_R, KEY_LEFTSHIFT, KEY_M, KEY_SPACE, BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
                     ioctl(fd, UI_SET_KEYBIT, code as i32);
                 }
-                for axis in [REL_X, REL_Y] {
+                for axis in [REL_X, REL_Y, REL_WHEEL] {
                     ioctl(fd, UI_SET_RELBIT, axis as i32);
                 }
                 let mut name = [0u8; 80];
@@ -393,7 +397,7 @@ pub mod linux {
                 }
             }
             thread::sleep(Duration::from_millis(120));
-            Self { uinput, stdin: io::stdin(), eof: false, sprinting: false }
+            Self { uinput, stdin: io::stdin(), eof: false, sprinting: false, heal_side: false }
         }
 
         fn emit(&mut self, type_: u16, code: u16, value: i32) {
@@ -483,7 +487,19 @@ pub mod linux {
                 Act::Light => self.tap(BTN_LEFT),
                 Act::Heavy => self.tap(BTN_RIGHT),
                 Act::Dodge => self.tap(KEY_SPACE),
-                Act::Heal => self.tap(KEY_R),
+                Act::Heal => {
+                    // Strafe/kite sideways while drinking the gourd so Wukong
+                    // does not stand still while recovering health.
+                    self.heal_side = !self.heal_side;
+                    let strafe = if self.heal_side { KEY_A } else { KEY_D };
+                    self.emit(EV_KEY, strafe, 1);
+                    self.emit(EV_SYN, SYN_REPORT, 0);
+                    thread::sleep(Duration::from_millis(20));
+                    self.tap(KEY_R);
+                    thread::sleep(Duration::from_millis(180));
+                    self.emit(EV_KEY, strafe, 0);
+                    self.emit(EV_SYN, SYN_REPORT, 0);
+                }
                 Act::Immob => self.tap(KEY_1),
                 Act::Cloud => self.tap(KEY_2),
                 Act::Lock => self.tap(BTN_MIDDLE),
@@ -511,6 +527,17 @@ pub mod linux {
 
         fn poll(&mut self) -> Ctrl {
             if self.eof { Ctrl::Quit } else { Ctrl::Run }
+        }
+
+        fn map_zoom_center(&mut self) {
+            for _ in 0..8 {
+                self.emit(EV_REL, REL_WHEEL, 1);
+                self.emit(EV_SYN, SYN_REPORT, 0);
+                thread::sleep(Duration::from_millis(30));
+            }
+            thread::sleep(Duration::from_millis(120));
+            self.tap(BTN_MIDDLE);
+            thread::sleep(Duration::from_millis(120));
         }
     }
 }

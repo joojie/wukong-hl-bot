@@ -9,6 +9,7 @@
 | [`JiahuiLei/Heuristic-Mimic`](https://github.com/JiahuiLei/Heuristic-Mimic) | `controller/runtime/runtime.cc`, `controller/cpp/online/mpc.cc` | Real-world zero-NN Unitree R1 controller. Two-speed reflex/planner split, `Timing<1000>` (`p50`/`p99`/`max`), `stale_tick`/`stale_plan` guards, `CLOCK_MONOTONIC` absolute deadlines. See [`HEURISTIC_MIMIC_NOTES.md`](HEURISTIC_MIMIC_NOTES.md). |
 | [`koriyoshi2041/heuristic-learning-experiments`](https://github.com/koriyoshi2041/heuristic-learning-experiments) | `extensions/drone/USAGE.md`, `extensions/racing/USAGE.md`, `extensions/traffic/USAGE.md`, `extensions/roadpriority/USAGE.md` | **Drone:** map + local sensor waypoint blending (`3/32 → 26/32`, `1/32 → 31/32`). **Racing:** pure-RGB adaptive speed (`17/24 → 24/24`, `99/100`). **Traffic:** temporary retreat (`547/560`). **Roadpriority:** connectivity check before full replan (`1,080 → 197`). See [`PATH_NAV_NOTES.md`](PATH_NAV_NOTES.md). |
 | [`sqc-cyh/SwiftVO`](https://github.com/sqc-cyh/SwiftVO) | `swiftvo.py`, `README.md` | **9,093 B** HL monocular visual odometry, **91.13 FPS** single CPU thread, zero GPU/NN. Upper/lower image split (yaw vs. forward/lateral), green-channel `18×30` strip matching, multi-stride (`1, 4, 12` frames). See [`PATH_NAV_NOTES.md`](PATH_NAV_NOTES.md). |
+| [`missionhub-oss/zllm`](https://github.com/missionhub-oss/zllm/tree/main/demos/gait) | `demos/gait/policy/vision.c`, `demos/gait/camera.md`, `demos/gait/firmware/perception.c` | Pure-CPU zero-NN Zephyr head-camera vision (~280 lines C). Brightness-adaptive color+luma `contrast()`, 16-scanline corridor RANSAC centerline + single-wall fallback (`hw_corridor`), center-strip ridge vs. solid wall `hazards()`, ground `surface()` texture, 120 ms stale-view expiry. See [`ZEPHYR_CAMERA_NOTES.md`](ZEPHYR_CAMERA_NOTES.md). |
 
 ## Foundational Writeups & Benchmarks
 
@@ -16,6 +17,7 @@
   - Core framing: *"A reflex might just be a cache for intelligence."* Program-space search, zero runtime tokens, byte-size reporting.
   - Companion repo (referenced in post; may require access / Git LFS): `https://github.com/Trinkle23897/beating-neural-nets`
 - **Additional Pure-RGB / ~1–5 KB HL Demos Cited in Notes**
+  - `@MilesCranmer` — `154 B` MNIST classifier (`S = X * ∇∇X` → low-freq cosine basis → `W @ f`). See [`MICRO_VISION_DESIGN.md`](MICRO_VISION_DESIGN.md).
   - [`cheng-haha.github.io/DemoParty/`](https://cheng-haha.github.io/DemoParty/) (`@z_code68632`, RGB + joints only, `97.75%` under random geometry)
   - `@yq_acc` — `1,593 B` Python, RGB alone, all 5 tasks, `2,100/2,100` fresh trials (X)
   - `@cheng_zhenglin` — `999 B`, point-cloud clustering, `99.8%` perturbed (X)
