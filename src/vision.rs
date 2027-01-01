@@ -168,7 +168,13 @@ impl Vision {
             let eb = if mo { false } else { has_enemy_bar(bgra) };
             self.enemy_streak = if eb { self.enemy_streak.saturating_add(1) } else { 0 };
             self.last_enemy = self.enemy_streak >= 2;
-            self.last_top_lock = if mo || eb || self.last_enemy { false } else { has_top_lock(bgra) };
+            let wall_ahead = !mo && crate::corridor::scan(bgra).hazard == crate::corridor::Hazard::Wall;
+            if self.last_enemy && wall_ahead {
+                self.last_enemy = false;
+                self.last_top_lock = true;
+            } else {
+                self.last_top_lock = if mo || eb || self.last_enemy { false } else { has_top_lock(bgra) };
+            }
             self.last_menu = if self.last_map_open || eb { false } else { has_menu(bgra) };
             let (pr, pl) = if mo { (false, false) } else { has_e_prompt(bgra) };
             self.last_prompt = pr;
@@ -1686,5 +1692,33 @@ mod tests {
             s = v.extract(&buf);
         }
         assert!(s.world_flow > 0.14, "asymmetric forward motion read as stuck: {}", s.world_flow);
+    }
+
+    #[test]
+    fn wall_occluded_enemy_is_promoted_to_top_lock_by_corridor_wall() {
+        let mut frame = vec![0u8; W * H * 4];
+        for i in (0..frame.len()).step_by(4) {
+            frame[i] = 35; frame[i + 1] = 38; frame[i + 2] = 42; frame[i + 3] = 255;
+        }
+        // Close textured dark rock wall across y=120..220 (mean luma ~55)
+        for y in 120..220 {
+            let (b, g, r) = if (y / 4) % 2 == 0 { (28, 32, 38) } else { (68, 76, 86) };
+            for x in 180..460 {
+                let i = (y * W + x) * 4;
+                frame[i] = b; frame[i + 1] = g; frame[i + 2] = r; frame[i + 3] = 255;
+            }
+        }
+        // Thin crimson regular-enemy HP bar at y=80, x=300..320
+        for x in 300..320 {
+            let i = (80 * W + x) * 4;
+            frame[i] = 40; frame[i + 1] = 40; frame[i + 2] = 210; frame[i + 3] = 255;
+        }
+        let mut v = Vision::new();
+        let mut s = State::default();
+        for _ in 0..5 {
+            s = v.extract(&frame);
+        }
+        assert!(s.top_lock, "wall-occluded enemy must be promoted to top_lock");
+        assert_eq!(s.boss_hp, 0.0, "wall-occluded enemy must not hold active boss_hp");
     }
 }

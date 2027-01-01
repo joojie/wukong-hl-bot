@@ -1,4 +1,5 @@
 mod eval;
+mod corridor;
 mod io;
 mod micro_vis;
 mod policy;
@@ -53,6 +54,7 @@ fn main() {
     let mut arm_deadline: Option<Instant> = None;
     let (mut map_seen, mut map_dumps) = (false, 0u32);
     let (mut esc_dumps, mut last_esc_dump) = (0u32, 0u64);
+    let mut last_corridor_log = 0u64;
     let (mut lowhp_dumps, mut last_lowhp_dump) = (0u32, 0u64);
     let (mut menu_dumps, mut last_menu_dump) = (0u32, 0u64);
     let (mut prompt_dumps, mut last_prompt_dump) = (0u32, 0u64);
@@ -133,6 +135,11 @@ fn main() {
         }
         backend.send(act);
         if zoom_map { backend.map_zoom_center(); }
+        if ticks % 4 == 0 && (ticks % 240 == 0 || (matches!(act, Act::Left | Act::Right | Act::Jump | Act::Back) && ticks.saturating_sub(last_corridor_log) >= 60)) {
+            last_corridor_log = ticks;
+            let cv = corridor::scan(&frame);
+            eprintln!("[shadow_corridor] tick={ticks} v={} sw={} inl={} cx={:.2} slp={:.2} hz={:?}@{} sf={:?} act={act:?}", cv.valid as u8, cv.single_wall as u8, cv.inliers, cv.center_x, cv.slope, cv.hazard, cv.hazard_row, cv.surface);
+        }
 
         if ticks > 0 {
             if prev_hp > 0.05 && s.hp > 0.05 && s.hp < prev_hp { dmg_taken += prev_hp - s.hp; }
