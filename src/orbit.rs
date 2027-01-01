@@ -52,6 +52,8 @@ pub struct OrbitController {
     last_logged_map_ms: u64,
     last_shrine_servo_ms: u64,
     last_road_servo_ms: u64,
+    last_sky_down_ms: u64,
+    low_flow_override_ms: u64,
 }
 
 impl OrbitController {
@@ -77,6 +79,8 @@ impl OrbitController {
             last_logged_map_ms: 0,
             last_shrine_servo_ms: 0,
             last_road_servo_ms: 0,
+            last_sky_down_ms: 0,
+            low_flow_override_ms: 2500,
         }
     }
 
@@ -111,7 +115,13 @@ impl OrbitController {
         map_turn_deg: Option<i16>,
         allow_shrine: bool,
     ) -> (i32, u8) {
-        let mut score = sc.open_depth as i32 + (sc.sector_open[1] as i32 + sc.sector_open[3] as i32) / 4;
+        // ep280: the stone stair at the Windrest nook was in the far-right sector
+        // (sector_open[4]=79..103, best_path_x=0.65, road_conf=255) while s1/s3 were
+        // negative; scoring only the near sides made every one of the 14 orbit scans
+        // all-negative and the bot backed off for 197 s. Count the outer sectors too.
+        let mut score = sc.open_depth as i32
+            + (sc.sector_open[1] as i32 + sc.sector_open[3] as i32) / 4
+            + (sc.sector_open[0] as i32 + sc.sector_open[4] as i32) / 4;
         let mut reason = 0u8; // 0=open_depth, 1=cave_exit, 2=map_align, 3=shrine
         if allow_shrine && (ui.prompt == PromptKind::OfferIncense || (sc.shrine_visible && sc.shrine_conf >= 78)) {
             score += 500;
@@ -227,6 +237,13 @@ impl OrbitController {
             return OrbitCmd::ForceInteract;
         }
 
+        // 5b. OCR `[E] Gather`: yield to the policy's prompt branch (settle + Interact).
+        // ep278: 25 Gather prompt ticks at 3 plants were missed because the shrine/road
+        // yaw servos and surveys returned before PassThrough; the trace showed Idle, 0 Interact.
+        if ui.prompt == PromptKind::Gather {
+            return OrbitCmd::PassThrough;
+        }
+
         // 6. Execute pending continuous BFS map turn right after returning to Gameplay.
         if matches!(self.phase, OrbitPhase::Cruise) {
             if let Some((deg, exp)) = self.pending_map_turn.take() {
@@ -254,10 +271,20 @@ impl OrbitController {
             return OrbitCmd::YawStep(dx);
         }
 
-        // 8. Live road/stair-following yaw servo while cruising (only curves when a real trail/stair turn opens up).
+        // 7b. Smooth sky-unlock pitch recovery when camera drifts up into bright sky/arches.
+        if matches!(self.phase, OrbitPhase::Cruise)
+            && sc.horizon_err == 1
+            && t_ms.saturating_sub(self.last_sky_down_ms) >= 500
+        {
+            self.last_sky_down_ms = t_ms;
+            return OrbitCmd::PitchStep(180);
+        }
+
+        // 8. Confidence-gated live road/stair-following yaw servo while cruising.
         if matches!(self.phase, OrbitPhase::Cruise) {
             let best_sec = sc.sector_open.into_iter().max().unwrap_or(0);
             if best_sec >= 50
+                && sc.road_conf >= 90
                 && best_sec >= sc.open_depth + 45
                 && sc.best_path_x.abs() >= 0.35
                 && t_ms.saturating_sub(self.last_road_servo_ms) >= 600
@@ -285,15 +312,16 @@ impl OrbitController {
                 } else {
                     self.low_flow_since_ms = None;
                 }
+                let block_wait = if sc.wall_conf >= 180 { 850 } else { 1200 };
                 let blocked_long = self
                     .blocked_since_ms
-                    .is_some_and(|s| t_ms.saturating_sub(s) >= 1200)
+                    .is_some_and(|s| t_ms.saturating_sub(s) >= block_wait)
                     && t_ms >= self.commit_until_ms;
                 let stuck_low_flow = self
                     .low_flow_since_ms
                     .is_some_and(|s| {
                         let dur = t_ms.saturating_sub(s);
-                        (dur >= 1400 && t_ms >= self.commit_until_ms) || dur >= 2500
+                        (dur >= 1400 && t_ms >= self.commit_until_ms) || dur >= self.low_flow_override_ms
                     });
                 let init_survey = !self.completed_any_orbit && ticks >= 30 && t_ms >= 500;
                 let junction_survey = t_ms >= self.last_orbit_ms + 14_000 && sc.open_depth < 80;
@@ -355,10 +383,25 @@ impl OrbitController {
                 let net_views = (best_k as i32 + 1).rem_euclid(12);
                 let signed_views = if net_views > 6 { net_views - 12 } else { net_views };
                 let rem_dx = signed_views * YAW_30_DEG;
+                let best_score = scores[best_k];
                 eprintln!("[orbit_360] tick={ticks} winner={winner_deg}deg reason={reason_name} scores={scores:?}");
                 self.completed_any_orbit = true;
                 self.last_orbit_ms = t_ms;
+                if best_score <= 0 && reasons[best_k] == 0 {
+                    // ep277: at the Windrest tree/fence dead end all 12 sector scores were
+                    // negative (-130..-6); the old code turned to the arbitrary least-bad
+                    // sector and re-surveyed after the 6 s commit, 11 times in 55 s while the
+                    // HUD was auto-hidden and Map presses failed. With no open sector, skip
+                    // the arbitrary turn and give the policy's escape ladder a 12 s window.
+                    // Only for reason=open_depth: a map_align/shrine/cave_exit target is a
+                    // real direction even when the local view is blocked (ep278 tick 6779).
+                    self.commit_until_ms = t_ms + 12_000;
+                    self.low_flow_override_ms = 12_000;
+                    self.phase = OrbitPhase::Cruise;
+                    return OrbitCmd::OverrideIdle;
+                }
                 self.commit_until_ms = t_ms + 6000;
+                self.low_flow_override_ms = 2500;
                 self.phase = OrbitPhase::Turning { rem_dx, due_ms: t_ms + 80 };
                 OrbitCmd::OverrideIdle
             }
@@ -435,6 +478,105 @@ mod tests {
         assert_eq!(o.update(4000, 60, false, 0.2, offer, sc, None), OrbitCmd::PassThrough);
         // After 12s leave window, OfferIncense intercepts again.
         assert_eq!(o.update(16_000, 300, false, 0.2, offer, sc, None), OrbitCmd::ForceInteract);
+    }
+
+    #[test]
+    fn high_confidence_wall_triggers_orbit_faster_than_low_confidence() {
+        let ui = UiReading::default();
+        let mut o_hi = OrbitController::new();
+        o_hi.completed_any_orbit = true;
+        o_hi.last_orbit_ms = 1000;
+        let sc_hi = SceneReading { blocked_ahead: true, wall_conf: 210, open_depth: -100, ..Default::default() };
+        assert_eq!(o_hi.update(2000, 100, false, 0.2, ui, sc_hi, None), OrbitCmd::PassThrough);
+        assert_eq!(o_hi.update(2900, 150, false, 0.2, ui, sc_hi, None), OrbitCmd::StopAndWait);
+
+        let mut o_lo = OrbitController::new();
+        o_lo.completed_any_orbit = true;
+        o_lo.last_orbit_ms = 1000;
+        let sc_lo = SceneReading { blocked_ahead: true, wall_conf: 40, open_depth: 10, ..Default::default() };
+        assert_eq!(o_lo.update(2000, 100, false, 0.2, ui, sc_lo, None), OrbitCmd::PassThrough);
+        assert_eq!(o_lo.update(2900, 150, false, 0.2, ui, sc_lo, None), OrbitCmd::PassThrough);
+    }
+
+    #[test]
+    fn low_road_confidence_suppresses_erratic_road_servo() {
+        let ui = UiReading::default();
+        let mut o = OrbitController::new();
+        o.completed_any_orbit = true;
+        o.last_orbit_ms = 1000;
+        let sc_uncertain = SceneReading {
+            sector_open: [120, 40, 20, 30, 10],
+            open_depth: 20,
+            best_path_x: -0.65,
+            road_conf: 45,
+            ..Default::default()
+        };
+        assert_eq!(o.update(2000, 100, false, 0.2, ui, sc_uncertain, None), OrbitCmd::PassThrough);
+        let sc_confident = SceneReading { road_conf: 180, ..sc_uncertain };
+        assert!(matches!(o.update(2100, 105, false, 0.2, ui, sc_confident, None), OrbitCmd::YawStep(_)));
+    }
+
+    #[test]
+    fn cruise_sky_horizon_error_pitches_down_to_recover() {
+        let ui = UiReading::default();
+        let mut o = OrbitController::new();
+        o.completed_any_orbit = true;
+        o.last_orbit_ms = 1000;
+        let sky = SceneReading { horizon_err: 1, open_depth: 90, ..Default::default() };
+        assert_eq!(o.update(1000, 100, false, 0.2, ui, sky, None), OrbitCmd::PitchStep(180));
+        assert_eq!(o.update(1200, 110, false, 0.2, ui, sky, None), OrbitCmd::PassThrough);
+        assert_eq!(o.update(1550, 130, false, 0.2, ui, sky, None), OrbitCmd::PitchStep(180));
+    }
+
+    #[test]
+    fn outer_sector_stair_counts_in_the_orbit_scan() {
+        let ui = UiReading::default();
+        // ep280 end frame: center blocked, near sides negative, far-right stair 84.
+        let sc = SceneReading { open_depth: 26, sector_open: [4, -68, -143, -79, 84], ..Default::default() };
+        let (s, _) = OrbitController::score_view(4, ui, sc, None, true);
+        assert!(s > 0, "the far-right stair (sector 4 = 84) must count in the scan, got {s}");
+    }
+
+    #[test]
+    fn gather_prompt_yields_to_the_policy_instead_of_the_road_servo() {
+        let mut o = OrbitController::new();
+        o.completed_any_orbit = true;
+        o.last_orbit_ms = 1000;
+        let sc = SceneReading {
+            open_depth: 50,
+            sector_open: [200; 5],
+            road_conf: 180,
+            best_path_x: 0.9,
+            ..Default::default()
+        };
+        // The road servo condition is satisfied here and would emit a YawStep...
+        let plain = UiReading::default();
+        assert!(matches!(o.update(2000, 100, false, 0.2, plain, sc, None), OrbitCmd::YawStep(_)));
+        // ...but a genuine Gather prompt must yield so the policy can press E.
+        let gather = UiReading { prompt: PromptKind::Gather, prompt_score: 2000, ..Default::default() };
+        assert_eq!(o.update(2600, 120, false, 0.2, gather, sc, None), OrbitCmd::PassThrough);
+    }
+
+    #[test]
+    fn all_blocked_orbit_skips_arbitrary_turn_and_backs_off() {
+        let mut o = OrbitController::new();
+        let ui = UiReading::default();
+        let blocked = SceneReading { open_depth: -100, sector_open: [-80; 5], ..Default::default() };
+        let mut t = 600u64;
+        assert_eq!(o.update(t, 30, false, 0.2, ui, blocked, None), OrbitCmd::StopAndWait);
+        t += 200;
+        assert_eq!(o.update(t, 35, false, 0.2, ui, blocked, None), OrbitCmd::OverrideIdle);
+        for i in 0..12 {
+            t += 200;
+            let cmd = o.update(t, 40 + i, false, 0.2, ui, blocked, None);
+            if i < 11 { assert_eq!(cmd, OrbitCmd::YawStep(YAW_30_DEG)); }
+            else { assert_eq!(cmd, OrbitCmd::OverrideIdle); }
+        }
+        assert!(matches!(o.phase, OrbitPhase::Cruise), "no open sector must skip the arbitrary turn");
+        assert_eq!(o.commit_until_ms, t + 12_000, "all-blocked survey must back off 12 s");
+        assert_eq!(o.update(t + 5000, 300, false, 0.02, ui, blocked, None), OrbitCmd::PassThrough);
+        assert_eq!(o.update(t + 11_900, 350, false, 0.02, ui, blocked, None), OrbitCmd::PassThrough);
+        assert_eq!(o.update(t + 12_100, 360, false, 0.02, ui, blocked, None), OrbitCmd::StopAndWait);
     }
 
     #[test]

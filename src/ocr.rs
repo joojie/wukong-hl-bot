@@ -158,7 +158,19 @@ fn classify_screen(bgra: &[u8]) -> (UiScreen, u64) {
         }
         py += 10;
     }
-    if top_d_pct >= 80 && parch * 100 >= parch_tot * 65 {
+    // ep276 map6 (HD, ticks 5280/102 s) was a sunlit dirt-slope gameplay frame that passed
+    // top-dark + parchment alone (HD top 80%, parch 65%) and opened a false map. Real maps
+    // also have the dark bottom control strip (Place Marker/Center/Return): bottom-right
+    // dark 64-96% vs 36% on the gameplay frame. Require it.
+    let (mut bot_d, mut bot_t) = (0u32, 0u32);
+    for by in (330..356).step_by(2) {
+        for bx in (350..620).step_by(6) {
+            let (r, g, b) = px(bgra, bx, by);
+            if (r as u16 + g as u16 + b as u16) < 180 { bot_d += 1; }
+            bot_t += 1;
+        }
+    }
+    if top_d_pct >= 80 && parch * 100 >= parch_tot * 65 && bot_t > 0 && bot_d * 100 >= bot_t * 55 {
         let th = region_dhash(bgra, 36, 40, 216, 88);
         return (UiScreen::MapChart, th);
     }
@@ -507,7 +519,21 @@ fn classify_screen_hd(bgra: &[u8]) -> (UiScreen, u64) {
         }
         py += 20;
     }
-    if top_d_pct >= 80 && parch * 100 >= parch_tot * 65 {
+    // The Journeyer's Chart bottom control strip: see the SD classifier note; ep276 map6
+    // gameplay had bottom-dark 36% vs 77-94% on the seven real HD maps.
+    let (mut bot_d, mut bot_t) = (0u32, 0u32);
+    let mut by = 660usize;
+    while by < 704 {
+        let mut bx = 700usize;
+        while bx < 1230 {
+            let (r, g, b) = px_hd(bgra, bx, by);
+            if (r as u16 + g as u16 + b as u16) < 180 { bot_d += 1; }
+            bot_t += 1;
+            bx += 12;
+        }
+        by += 4;
+    }
+    if top_d_pct >= 80 && parch * 100 >= parch_tot * 65 && bot_t > 0 && bot_d * 100 >= bot_t * 55 {
         return (UiScreen::MapChart, region_dhash_hd(bgra, 72, 80, 432, 176));
     }
 
@@ -817,7 +843,20 @@ fn classify_screen_fhd(bgra: &[u8]) -> (UiScreen, u64) {
         }
         py += 30;
     }
-    if top_d_pct >= 80 && parch * 100 >= parch_tot * 65 {
+    // The Journeyer's Chart bottom control strip (geometry x1.5 from HD).
+    let (mut bot_d, mut bot_t) = (0u32, 0u32);
+    let mut by = 990usize;
+    while by < 1056 {
+        let mut bx = 1050usize;
+        while bx < 1845 {
+            let (r, g, b) = px_fhd(bgra, bx, by);
+            if (r as u16 + g as u16 + b as u16) < 180 { bot_d += 1; }
+            bot_t += 1;
+            bx += 18;
+        }
+        by += 6;
+    }
+    if top_d_pct >= 80 && parch * 100 >= parch_tot * 65 && bot_t > 0 && bot_d * 100 >= bot_t * 55 {
         return (UiScreen::MapChart, region_dhash_fhd(bgra, 108, 120, 648, 264));
     }
 
@@ -1091,10 +1130,15 @@ mod tests {
         fill(&mut f, 60, 55, 50);
         assert_eq!(read_screen(&f).screen, UiScreen::Gameplay);
 
-        // MapChart: dark top strip + warm parchment body
+        // MapChart: dark top strip + warm parchment body + dark bottom control strip
         fill(&mut f, 165, 120, 75);
         for y in 0..38 { for x in 0..W { set(&mut f, x, y, 18, 16, 15); } }
+        for y in 330..H { for x in 0..W { set(&mut f, x, y, 18, 16, 15); } }
         assert_eq!(read_screen(&f).screen, UiScreen::MapChart);
+        // ep276 map6: warm sunlit gameplay with a dark top bar but NO dark bottom control
+        // strip must stay Gameplay (top-dark + parchment alone is not a map).
+        for y in 330..H { for x in 0..W { set(&mut f, x, y, 165, 120, 75); } }
+        assert_eq!(read_screen(&f).screen, UiScreen::Gameplay);
 
         // PauseMenu: dark top strip + active bright tab box (~54px wide -> run=27)
         fill(&mut f, 28, 26, 24);
@@ -1164,6 +1208,20 @@ mod tests {
             }
         }
         assert_eq!(read_screen_hd(&f).screen, UiScreen::PauseMenu);
+
+        // MapChart at 1280x720 needs the dark top strip AND the dark bottom control strip.
+        for p in f.chunks_exact_mut(4) { p[0] = 75; p[1] = 120; p[2] = 165; p[3] = 255; }
+        for y in 0..76 { for x in 0..HD_W {
+            let i = (y * HD_W + x) * 4;
+            f[i] = 15; f[i + 1] = 16; f[i + 2] = 18;
+        }}
+        assert_eq!(read_screen_hd(&f).screen, UiScreen::Gameplay,
+            "warm gameplay with a dark top bar but no bottom control strip is not a map");
+        for y in 660..HD_H { for x in 0..HD_W {
+            let i = (y * HD_W + x) * 4;
+            f[i] = 15; f[i + 1] = 16; f[i + 2] = 18;
+        }}
+        assert_eq!(read_screen_hd(&f).screen, UiScreen::MapChart);
 
         // Gather vs OfferIncense at 1280x720
         let draw_hd = |long: bool| -> Vec<u8> {

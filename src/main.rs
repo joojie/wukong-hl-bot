@@ -23,6 +23,15 @@ fn main() {
         eval::run_eval(POLICY_BYTES, verbose);
         return;
     }
+    if args.iter().any(|a| a == "--eval-splits") {
+        let verbose = args.iter().any(|a| a == "--eval-verbose");
+        eval::run_eval_splits(POLICY_BYTES, verbose);
+        return;
+    }
+    if args.iter().any(|a| a == "--eval-adversarial") {
+        eval::run_eval_adversarial(POLICY_BYTES);
+        return;
+    }
     if let Some(dir) = arg_val(&args, "--bench-vision") {
         bench_vision(&dir);
         return;
@@ -72,9 +81,11 @@ fn main() {
     let mut map_zoomed_ms: Option<u64> = None;
     let mut last_ui = ocr::UiReading::default();
     let mut last_sc = scene::SceneReading::default();
+    let mut last_shrine_menu_ms: Option<u64> = None;
     let (mut lowhp_dumps, mut last_lowhp_dump) = (0u32, 0u64);
     let (mut menu_dumps, mut last_menu_dump) = (0u32, 0u64);
     let (mut prompt_dumps, mut last_prompt_dump) = (0u32, 0u64);
+    let (mut pause_dumps, mut last_pause_dump) = (0u32, 0u64);
 
     eprintln!("wukong-bot | mode={} | res={} | policy={} B | {} Hz | delay={}s | F8=pause END=quit",
         if observe { "observe-only (0 inputs)" } else if dry_run { "dry-run" } else if use_stdin { "live-linux-uinput" } else { "live-win32" },
@@ -145,14 +156,20 @@ fn main() {
             } else {
                 scene::analyze(&frame)
             };
+            if last_ui.screen == ocr::UiScreen::ShrineMenu {
+                last_shrine_menu_ms = Some(t_ms);
+            }
+            // ep281: the BFS behind-heels shrine skip is valid only in the 12 s post-Rest
+            // window; outside it the close shrine must stay a target (5 charts planned nothing).
+            let skip_behind_shrine = last_shrine_menu_ms.is_some_and(|s| t_ms < s + 12_000);
             if last_ui.screen == ocr::UiScreen::MapChart {
                 if map_zoomed_ms.is_some_and(|zm| t_ms >= zm + 350) {
                     map_plan = Some(if use_fhd {
-                        map_nav::plan_fhd(&frame_fhd)
+                        map_nav::plan_fhd_with(&frame_fhd, skip_behind_shrine)
                     } else if use_hd {
-                        map_nav::plan_hd(&frame_hd)
+                        map_nav::plan_hd_with(&frame_hd, skip_behind_shrine)
                     } else {
-                        map_nav::plan(&frame)
+                        map_nav::plan_with(&frame, skip_behind_shrine)
                     });
                 }
             }
@@ -188,7 +205,7 @@ fn main() {
             map_seen = false;
             map_zoomed_ms = None;
         }
-        let in_combat = s.boss_hp > 0.05 || s.threat > 0.25;
+        let in_combat = s.boss_hp > 0.05 || (s.threat > 0.25 && last_sc.horizon_err != 1);
         let orb_cmd = if !dry_run && !observe {
             orb.update(t_ms, ticks, in_combat, s.world_flow, last_ui, last_sc, map_plan)
         } else {
@@ -223,6 +240,15 @@ fn main() {
             last_lowhp_dump = ticks;
             lowhp_dumps += 1;
             if let Some(p) = &dump_path { dump_frame_active(&format!("{p}.lowhp{lowhp_dumps}.ppm"), &frame, &frame_hd, &frame_fhd, use_hd, use_fhd); }
+        }
+        // ep279: capture the frame whenever the OCR reports PauseMenu (ep277 tick 5326 and
+        // ep279 tick 3622 both sent Esc, the latter 0.6 s before a map plan — likely the dark
+        // map-close transition). Needed to tell a real pause menu from a transition FP.
+        if last_ui.screen == ocr::UiScreen::PauseMenu && ticks.saturating_sub(last_pause_dump) >= 60 {
+            last_pause_dump = ticks;
+            pause_dumps += 1;
+            eprintln!("[pause_dump] tick={ticks} frame=pause{pause_dumps}");
+            if let Some(p) = &dump_path { dump_frame_active(&format!("{p}.pause{pause_dumps}.ppm"), &frame, &frame_hd, &frame_fhd, use_hd, use_fhd); }
         }
         if s.prompt && ticks.saturating_sub(last_prompt_dump) >= 60 {
             last_prompt_dump = ticks;
@@ -375,12 +401,14 @@ fn bench_vision(dir: &str) {
         } else {
             let t1 = Instant::now();
             let sc = scene::analyze(&bgra);
+            let (uig_c, _uig_s, uig_conf) = micro_vis::score_ui_gate(&bgra);
             let d_sc = t1.elapsed().as_micros();
             scene_us += d_sc;
             println!(
-                "{name:28} ui={:?} prompt={:?}({},{},sc={}) hash={:#018x} | SCENE luma={} blk={} hor={} best_x={:.2} sec={:?} shrine={}({:.2},c={}) exit={}({:.2}) | ocr={}us sc={}us",
+                "{name:28} ui={:?} prompt={:?}({},{},sc={}) hash={:#018x} | SCENE luma={} blk={} hor={} best_x={:.2} sec={:?} rc={} wc={} uig={}({}) shrine={}({:.2},c={}) exit={}({:.2}) | ocr={}us sc={}us",
                 ui.screen, ui.prompt, ui.prompt_x, ui.prompt_y, ui.prompt_score, ui.title_hash,
                 sc.avg_luma, sc.blocked_ahead as u8, sc.horizon_err, sc.best_path_x, sc.sector_open,
+                sc.road_conf, sc.wall_conf, micro_vis::UIGATE_CLASSES[uig_c], uig_conf,
                 sc.shrine_visible as u8, sc.shrine_x, sc.shrine_conf, sc.cave_exit_visible as u8, sc.cave_exit_x,
                 d_ocr, d_sc
             );

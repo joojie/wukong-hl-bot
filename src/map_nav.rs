@@ -213,9 +213,30 @@ fn px_fhd(bgra: &[u8], x: usize, y: usize) -> (u8, u8, u8) {
     (bgra[i + 2], bgra[i + 1], bgra[i])
 }
 
+#[inline(always)]
+fn classify_chart_cell(min_lum: u16, ar: u8, ag: u8, ab: u8) -> u8 {
+    let al = (ar as u16 + ag as u16 + ab as u16) / 3;
+    if min_lum < 45 {
+        0 // crisp dark ink mountain ridge / border
+    } else if (112..=145).contains(&al) && ab >= 82 && ar.saturating_sub(ab) >= 45 && !is_chart_white(ar, ag, ab) {
+        0 // impassable decorative cream cloud swirl (blocks east chasm cut!)
+    } else if (66..=98).contains(&al) && ar.saturating_sub(ab) <= 72 && ab < 82 {
+        1 // real muted stone road & bridge deck (Windrest Bridge, courtyard road)
+    } else if al <= 115 && ar >= 134 && ar.saturating_sub(ab) >= 74 && ab < 82 {
+        6 // orange/yellow sand chasm & high ridge (strongly avoided)
+    } else if ar > ag.saturating_add(8) && ag > ab.saturating_add(6) && al >= 105 && ab < 82 {
+        1 // bright open tan road / parchment
+    } else if al >= 50 && (ar >= ab.saturating_add(6) || al >= 170) {
+        3 // shaded cave floor / transition / white shrine border
+    } else {
+        0
+    }
+}
+
 /// Build a `160x90` terrain cost map directly from `1920x1080` Full HD using `3x3`
 /// local min-luma ink detection over each `12x12` FHD cell so thin map ridges never alias.
-pub fn plan_fhd(bgra_fhd: &[u8]) -> MapPlan {
+pub fn plan_fhd(bgra_fhd: &[u8]) -> MapPlan { plan_fhd_with(bgra_fhd, true) }
+pub fn plan_fhd_with(bgra_fhd: &[u8], skip_behind_shrine: bool) -> MapPlan {
     let mut mp = MapPlan::default();
     if bgra_fhd.len() < FHD_W * FHD_H * 4 { return mp; }
     let mut visited = [false; 36 * 36];
@@ -339,25 +360,16 @@ pub fn plan_fhd(bgra_fhd: &[u8]) -> MapPlan {
     for gy in 11..80 {
         for gx in 32..142 {
             let (bx, by) = (gx * 12, gy * 12);
-            let (mut min_lum, mut lum_sum, mut r0, mut g0, mut b0) = (255u16, 0u16, 0u8, 0u8, 0u8);
+            let (mut min_lum, mut rs, mut gs, mut bs) = (255u16, 0u16, 0u16, 0u16);
             for oy in 0..3 {
                 for ox in 0..3 {
                     let (r, g, b) = px_fhd(bgra_fhd, bx + 2 + ox * 4, by + 2 + oy * 4);
                     let l = (r as u16 + g as u16 + b as u16) / 3;
                     if l < min_lum { min_lum = l; }
-                    lum_sum += l;
-                    if ox == 1 && oy == 1 { r0 = r; g0 = g; b0 = b; }
+                    rs += r as u16; gs += g as u16; bs += b as u16;
                 }
             }
-            let avg_lum = lum_sum / 9;
-            let idx = gy * GW + gx;
-            if min_lum < 60 {
-                cost[idx] = 0;
-            } else if r0 > g0.saturating_add(8) && g0 > b0.saturating_add(6) && avg_lum >= 105 {
-                cost[idx] = 1;
-            } else if avg_lum >= 68 {
-                cost[idx] = 3;
-            }
+            cost[gy * GW + gx] = classify_chart_cell(min_lum, (rs / 9) as u8, (gs / 9) as u8, (bs / 9) as u8);
         }
     }
     let sgx = (px0 / 12).clamp(32, 141);
@@ -370,13 +382,14 @@ pub fn plan_fhd(bgra_fhd: &[u8]) -> MapPlan {
     for i in 0..shrine_cnt as usize {
         cost[(shrines[i].1 as usize / 4).clamp(11, 79) * GW + (shrines[i].0 as usize / 4).clamp(32, 141)] = 1;
     }
-    run_bfs_fill(&cost, sgx, sgy, (px0 / 3) as f32, (py0 / 3) as f32, heading_deg, &shrines, shrine_cnt, &mut mp);
+    run_bfs_fill(&cost, sgx, sgy, (px0 / 3) as f32, (py0 / 3) as f32, heading_deg, &shrines, shrine_cnt, &mut mp, skip_behind_shrine);
     mp
 }
 
 /// Build a `160x90` terrain cost map directly from `1280x720` HD using 2x2 local
 /// min-luma ink detection so thin 1-2 px dark mountain ridges never alias away.
-pub fn plan_hd(bgra_hd: &[u8]) -> MapPlan {
+pub fn plan_hd(bgra_hd: &[u8]) -> MapPlan { plan_hd_with(bgra_hd, true) }
+pub fn plan_hd_with(bgra_hd: &[u8], skip_behind_shrine: bool) -> MapPlan {
     let mut mp = MapPlan::default();
     if bgra_hd.len() < HD_W * HD_H * 4 {
         return mp;
@@ -505,27 +518,16 @@ pub fn plan_hd(bgra_hd: &[u8]) -> MapPlan {
     for gy in 11..80 {
         for gx in 32..142 {
             let (bx, by) = (gx * 8, gy * 8);
-            let mut min_lum = 255u16;
-            let mut lum_sum = 0u16;
-            let (mut r0, mut g0, mut b0) = (0u8, 0u8, 0u8);
+            let (mut min_lum, mut rs, mut gs, mut bs) = (255u16, 0u16, 0u16, 0u16);
             for oy in 0..2 {
                 for ox in 0..2 {
                     let (r, g, b) = px_hd(bgra_hd, bx + 2 + ox * 4, by + 2 + oy * 4);
                     let l = (r as u16 + g as u16 + b as u16) / 3;
                     if l < min_lum { min_lum = l; }
-                    lum_sum += l;
-                    if ox == 0 && oy == 0 { r0 = r; g0 = g; b0 = b; }
+                    rs += r as u16; gs += g as u16; bs += b as u16;
                 }
             }
-            let avg_lum = lum_sum / 4;
-            let idx = gy * GW + gx;
-            if min_lum < 45 {
-                cost[idx] = 0; // preserves crisp dark ink ridges while opening shaded cave corridors
-            } else if r0 > g0.saturating_add(8) && g0 > b0.saturating_add(6) && avg_lum >= 105 {
-                cost[idx] = 1;
-            } else if avg_lum >= 55 && (r0 >= b0.saturating_add(8) || avg_lum >= 170) {
-                cost[idx] = 3;
-            }
+            cost[gy * GW + gx] = classify_chart_cell(min_lum, (rs / 4) as u8, (gs / 4) as u8, (bs / 4) as u8);
         }
     }
 
@@ -542,7 +544,7 @@ pub fn plan_hd(bgra_hd: &[u8]) -> MapPlan {
         cost[sy * GW + sx] = 1;
     }
 
-    run_bfs_fill(&cost, sgx, sgy, (px0 / 2) as f32, (py0 / 2) as f32, heading_deg, &shrines, shrine_cnt, &mut mp);
+    run_bfs_fill(&cost, sgx, sgy, (px0 / 2) as f32, (py0 / 2) as f32, heading_deg, &shrines, shrine_cnt, &mut mp, skip_behind_shrine);
     mp
 }
 
@@ -556,6 +558,7 @@ fn run_bfs_fill(
     shrines: &[(u16, u16); 8],
     shrine_cnt: u8,
     mp: &mut MapPlan,
+    skip_behind_shrine: bool,
 ) {
     let mut dist = [INF; CELLS];
     let mut parent = [u16::MAX; CELLS];
@@ -594,15 +597,16 @@ fn run_bfs_fill(
         let sx = (shrines[i].0 as usize / 4).clamp(32, 141);
         let sy = (shrines[i].1 as usize / 4).clamp(11, 79);
         let idx = sy * GW + sx;
-        if dist[idx] < best_shrine_d {
-            // Skip a shrine right behind Wukong's heels (< 65px and > 95° turn), e.g., just rested!
+        if dist[idx] < best_shrine_d && dist[idx] <= 125 {
+            // Skip a shrine right behind Wukong's heels (< 155px and > 95° turn) ONLY in
+            // the post-Rest window (ep281: the bot had NOT rested; skipping the behind
+            // shrine left no target and 5 charts planned nothing while the shrine stayed 22px away).
             let sdx = shrines[i].0 as f32 - px_f;
             let sdy = shrines[i].1 as f32 - py_f;
             let dpx = (sdx * sdx + sdy * sdy).sqrt();
             let sdeg = sdx.atan2(-sdy).to_degrees().round() as i32;
             let sturn = norm_deg(sdeg - heading_deg as i32);
-            // Skip a shrine right behind Wukong's heels (< 95px and > 95° turn), e.g., just rested!
-            if dpx < 95.0 && sturn.abs() > 95 {
+            if skip_behind_shrine && dpx < 155.0 && sturn.abs() > 95 {
                 continue;
             }
             best_shrine_d = dist[idx];
@@ -617,9 +621,16 @@ fn run_bfs_fill(
             for gx in 35..139 {
                 let idx = gy * GW + gx;
                 if cost[idx] == 1 && dist[idx] < INF && dist[idx] >= 12 {
-                    let dot = (gx as f32 - sgx as f32) * hx + (gy as f32 - sgy as f32) * hy;
-                    let align = (dot * 3.0) as i32 + if dot < 0.0 { -120 } else { 0 };
-                    let score = dist[idx] as i32 + align;
+                    let dx = gx as f32 - sgx as f32;
+                    let dy = gy as f32 - sgy as f32;
+                    let euc = (dx * dx + dy * dy).sqrt();
+                    // Reject winding detours around ink walls or decorative clouds/chasms.
+                    if (dist[idx] as f32) > euc * 2.2 + 8.0 { continue; }
+                    let dot = dx * hx + dy * hy;
+                    let align = (dot * 3.0) as i32 + if dot < 0.0 { -100 } else { 0 };
+                    // Reward straight unobstructed bridge/road corridors ahead.
+                    let straight_bonus = if (dist[idx] as f32) <= euc * 1.45 + 4.0 { 40 } else { 0 };
+                    let score = (euc * 4.0) as i32 + align + straight_bonus;
                     if score > best_fr { best_fr = score; goal = Some((idx, MapTarget::Frontier)); }
                 }
             }
@@ -642,7 +653,8 @@ fn run_bfs_fill(
 }
 
 /// Build a `160x90` terrain cost map and run cost-weighted BFS to find the next waypoint turn.
-pub fn plan(bgra: &[u8]) -> MapPlan {
+pub fn plan(bgra: &[u8]) -> MapPlan { plan_with(bgra, true) }
+pub fn plan_with(bgra: &[u8], skip_behind_shrine: bool) -> MapPlan {
     let mut mp = MapPlan::default();
     if bgra.len() < W * H * 4 {
         return mp;
@@ -658,20 +670,21 @@ pub fn plan(bgra: &[u8]) -> MapPlan {
     let (shrines, shrine_cnt) = find_shrines(bgra, px0, py0);
     mp.shrine_count = shrine_cnt;
 
-    // Terrain cost: 0=blocked (dark ink ridge/UI), 1=bright road/bridge, 3=smooth cave floor
+    // Terrain cost via unified cloud-blocking / bridge-prioritizing classifier
     let mut cost = [0u8; CELLS];
     for gy in 11..80 {
         for gx in 32..142 {
-            let (r, g, b) = px(bgra, gx * 4, gy * 4);
-            let lum = (r as u16 + g as u16 + b as u16) / 3;
-            let idx = gy * GW + gx;
-            if lum < 64 {
-                cost[idx] = 0; // dark ink mountain ridge line
-            } else if r > g.saturating_add(8) && g > b.saturating_add(6) && lum >= 105 {
-                cost[idx] = 1; // bright paved/sandy road or bridge
-            } else if lum >= 68 {
-                cost[idx] = 3; // navigable brown cave floor / transition
+            let (bx, by) = (gx * 4, gy * 4);
+            let (mut min_lum, mut rs, mut gs, mut bs) = (255u16, 0u16, 0u16, 0u16);
+            for oy in [1usize, 3] {
+                for ox in [1usize, 3] {
+                    let (r, g, b) = px(bgra, bx + ox, by + oy);
+                    let l = (r as u16 + g as u16 + b as u16) / 3;
+                    if l < min_lum { min_lum = l; }
+                    rs += r as u16; gs += g as u16; bs += b as u16;
+                }
             }
+            cost[gy * GW + gx] = classify_chart_cell(min_lum, (rs / 4) as u8, (gs / 4) as u8, (bs / 4) as u8);
         }
     }
 
@@ -685,125 +698,13 @@ pub fn plan(bgra: &[u8]) -> MapPlan {
             cost[y * GW + x] = 1;
         }
     }
-    // Also mark detected shrine icon cells traversable (white icons can sit on dark borders)
     for i in 0..shrine_cnt as usize {
         let sx = (shrines[i].0 as usize / 4).clamp(32, 141);
         let sy = (shrines[i].1 as usize / 4).clamp(11, 79);
         cost[sy * GW + sx] = 1;
     }
 
-    // Dial-like bucket queue / simple zero-alloc ring BFS relaxing by terrain cost (up to 4800 pops)
-    let mut dist = [INF; CELLS];
-    let mut parent = [u16::MAX; CELLS];
-    let mut q = [0u16; 8192];
-    let (mut head, mut tail) = (0usize, 0usize);
-    let start = (sgy * GW + sgx) as u16;
-    dist[start as usize] = 0;
-    q[tail] = start;
-    tail = (tail + 1) & 8191;
-
-    let mut pops = 0usize;
-    while head != tail && pops < 24_000 {
-        let u = q[head] as usize;
-        head = (head + 1) & 8191;
-        pops += 1;
-        let ux = u % GW;
-        let uy = u / GW;
-        let du = dist[u];
-        for &(dx, dy) in &[(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
-            let nx = ux as isize + dx;
-            let ny = uy as isize + dy;
-            if !(32..142).contains(&nx) || !(11..80).contains(&ny) {
-                continue;
-            }
-            let v = (ny as usize) * GW + (nx as usize);
-            let c = cost[v];
-            if c == 0 {
-                continue;
-            }
-            let nd = du.saturating_add(c as u16);
-            if nd < dist[v] {
-                dist[v] = nd;
-                parent[v] = u as u16;
-                let nt = (tail + 1) & 8191;
-                if nt != head {
-                    q[tail] = v as u16;
-                    tail = nt;
-                }
-            }
-        }
-    }
-
-    // Pick goal: nearest reachable Shrine if any; else farthest bright road Frontier
-    let mut goal: Option<(usize, MapTarget)> = None;
-    let mut best_shrine_d = INF;
-    for i in 0..shrine_cnt as usize {
-        let sx = (shrines[i].0 as usize / 4).clamp(32, 141);
-        let sy = (shrines[i].1 as usize / 4).clamp(11, 79);
-        let idx = sy * GW + sx;
-        if dist[idx] < best_shrine_d {
-            // Skip a shrine right behind Wukong's heels (< 65px and > 95° turn), e.g., just rested!
-            let sdx = shrines[i].0 as f32 - px0 as f32;
-            let sdy = shrines[i].1 as f32 - py0 as f32;
-            let dpx = (sdx * sdx + sdy * sdy).sqrt();
-            let sdeg = sdx.atan2(-sdy).to_degrees().round() as i32;
-            let sturn = norm_deg(sdeg - heading_deg as i32);
-            // Skip a shrine right behind Wukong's heels (< 95px and > 95° turn), e.g., just rested!
-            if dpx < 95.0 && sturn.abs() > 95 {
-                continue;
-            }
-            best_shrine_d = dist[idx];
-            goal = Some((idx, MapTarget::Shrine));
-        }
-    }
-    if goal.is_none() {
-        let hx = (heading_deg as f32).to_radians().sin();
-        let hy = -(heading_deg as f32).to_radians().cos();
-        let mut best_fr = i32::MIN;
-        for gy in 14..77 {
-            for gx in 35..139 {
-                let idx = gy * GW + gx;
-                if cost[idx] == 1 && dist[idx] < INF && dist[idx] >= 12 {
-                    let dot = (gx as f32 - sgx as f32) * hx + (gy as f32 - sgy as f32) * hy;
-                    let align = (dot * 3.0) as i32 + if dot < 0.0 { -120 } else { 0 };
-                    let score = dist[idx] as i32 + align;
-                    if score > best_fr {
-                        best_fr = score;
-                        goal = Some((idx, MapTarget::Frontier));
-                    }
-                }
-            }
-        }
-    }
-
-    let Some((g_idx, target_kind)) = goal else {
-        return mp;
-    };
-    mp.target_kind = target_kind;
-    let gx_f = (g_idx % GW) as f32 * 4.0;
-    let gy_f = (g_idx / GW) as f32 * 4.0;
-    mp.target_dist_px = ((gx_f - px0 as f32).powi(2) + (gy_f - py0 as f32).powi(2)).sqrt() as u16;
-
-    // Walk back along parent pointers to choose a waypoint ~12 cells ahead of the player
-    let mut cur = g_idx;
-    let mut steps = 0usize;
-    let mut path_buf = [0u16; 256];
-    while cur != start as usize && parent[cur] != u16::MAX && steps < 256 {
-        path_buf[steps] = cur as u16;
-        cur = parent[cur] as usize;
-        steps += 1;
-    }
-    let wp = if steps >= 10 {
-        path_buf[steps - 10] as usize
-    } else if steps > 0 {
-        path_buf[0] as usize
-    } else {
-        g_idx
-    };
-    let wx = (wp % GW) as f32 * 4.0;
-    let wy = (wp / GW) as f32 * 4.0;
-    let desired_deg = (wx - px0 as f32).atan2(-(wy - py0 as f32)).to_degrees().round() as i32;
-    mp.target_turn_deg = norm_deg(desired_deg - heading_deg as i32);
+    run_bfs_fill(&cost, sgx, sgy, px0 as f32, py0 as f32, heading_deg, &shrines, shrine_cnt, &mut mp, skip_behind_shrine);
     mp
 }
 
@@ -846,6 +747,24 @@ mod tests {
     }
 
     #[test]
+    fn behind_shrine_is_targeted_unless_the_post_rest_skip_is_set() {
+        let mut f = vec![0u8; W * H * 4];
+        fill(&mut f, 165, 125, 80);
+        // Player arrowhead at (320,180) pointing North
+        for y in 176..186 { for x in 316..324 { set(&mut f, x, y, 235, 235, 230); } }
+        for y in 168..176 { set(&mut f, 320, y, 235, 235, 230); set(&mut f, 321, y, 235, 235, 230); }
+        // Keeper's Shrine icon directly behind (south) at (320,240), 60 px away
+        for y in 234..246 { for x in 314..326 { set(&mut f, x, y, 235, 235, 230); } }
+        let p = plan_with(&f, false);
+        assert!(p.valid && p.shrine_count == 1, "{p:?}");
+        assert_eq!(p.target_kind, MapTarget::Shrine,
+            "a close behind shrine must stay a target when the post-rest skip is off: {p:?}");
+        let q = plan(&f);
+        assert_ne!(q.target_kind, MapTarget::Shrine,
+            "the post-rest skip must ignore the behind-heels shrine: {q:?}");
+    }
+
+    #[test]
     fn hd_720p_bfs_catches_thin_ink_ridge() {
         let mut f = vec![0u8; HD_W * HD_H * 4];
         for p in f.chunks_exact_mut(4) { p[0] = 80; p[1] = 125; p[2] = 165; p[3] = 255; }
@@ -858,6 +777,47 @@ mod tests {
         for y in 220..520 { for x in 720..724 { let i = (y * HD_W + x) * 4; f[i] = 16; f[i + 1] = 20; f[i + 2] = 25; } }
         let p = plan_hd(&f);
         assert!(p.valid && p.shrine_count == 1 && p.target_kind == MapTarget::Shrine, "{p:?}");
+    }
+
+    #[test]
+    fn bridge_alignment_blocks_cloud_chasm_and_routes_north_across_bridge() {
+        let mut f = vec![0u8; HD_W * HD_H * 4];
+        // Fill with impassable dark ridge/border
+        for p in f.chunks_exact_mut(4) { p[0] = 20; p[1] = 24; p[2] = 30; p[3] = 255; }
+        // Decorative cream cloud swirl blocking the east side (153, 126, 92)
+        for y in 200..440 {
+            for x in 680..980 {
+                let i = (y * HD_W + x) * 4;
+                f[i] = 92; f[i + 1] = 126; f[i + 2] = 153;
+            }
+        }
+        // Muted stone bridge deck running straight North from player (640,360) -> (640,120)
+        for y in 120..400 {
+            for x in 624..656 {
+                let i = (y * HD_W + x) * 4;
+                f[i] = 60; f[i + 1] = 87; f[i + 2] = 119;
+            }
+        }
+        // Distant shrine east across the cloud chasm (must be blocked by cloud swirl!)
+        for y in 348..372 {
+            for x in 990..1014 {
+                let i = (y * HD_W + x) * 4;
+                f[i] = 230; f[i + 1] = 235; f[i + 2] = 235;
+            }
+        }
+        // Player arrowhead at (640,360) pointing SE (~135 deg)
+        for y in 350..370 { for x in 630..650 { let i = (y * HD_W + x) * 4; f[i] = 230; f[i + 1] = 235; f[i + 2] = 235; } }
+        for d in 0..14 {
+            for w in 0..4 {
+                let (x, y) = (640 + d, 360 + d + w);
+                if x < HD_W && y < HD_H { let i = (y * HD_W + x) * 4; f[i] = 230; f[i + 1] = 235; f[i + 2] = 235; }
+            }
+        }
+        let p = plan_hd(&f);
+        assert!(p.valid && p.target_kind == MapTarget::Frontier, "expected North bridge Frontier, got {p:?}");
+        let desired_deg = (p.heading_deg as i32 + p.target_turn_deg as i32).rem_euclid(360);
+        let dist_north = desired_deg.min(360 - desired_deg);
+        assert!(dist_north <= 20, "expected North (~0deg), got desired={desired_deg}deg ({p:?})");
     }
 
     #[test]

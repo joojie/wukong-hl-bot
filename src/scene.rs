@@ -22,6 +22,8 @@ pub struct SceneReading {
     pub cave_exit_visible: bool,
     pub cave_exit_x: f32, // -1.0 .. +1.0
     pub blocked_ahead: bool,
+    pub road_conf: u8,    // 0..=255 confidence that a clear road/stair/bridge path is present
+    pub wall_conf: u8,    // 0..=255 confidence that a solid wall blocks center ahead
     pub horizon_err: i8,  // -1 too down (LookUp), 0 level, +1 too up (LookDown)
     pub avg_luma: u8,
 }
@@ -300,6 +302,14 @@ fn score_road_sectors<F>(
     out.open_depth = out.sector_open[2];
     out.best_path_x = (((60 + best_sec * 104 + 52) * scale) as f32 / wf) - 1.0;
     out.blocked_ahead = out.sector_open[2] < 25;
+    out.wall_conf = ((25 - out.open_depth as i32).max(0) * 255 / 140).clamp(0, 255) as u8;
+    let best_s = best_score as i32;
+    let margin = (best_s - out.open_depth as i32).max(0);
+    out.road_conf = if best_s > 0 {
+        ((best_s * 3) / 2 + margin).clamp(0, 255) as u8
+    } else {
+        0
+    };
     if out.avg_luma < 40 && bright_exit_best >= 14 {
         out.cave_exit_visible = true;
         out.cave_exit_x = bright_exit_x;

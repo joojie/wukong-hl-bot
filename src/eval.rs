@@ -82,6 +82,280 @@ pub fn run_eval(policy_bytes: usize, verbose: bool) {
     );
 }
 
+/// Evaluate 3 disjoint populations (Train / Validation / Blind) to expose overfitting vs generalization.
+pub fn run_eval_splits(policy_bytes: usize, verbose: bool) {
+    let suites: [(&str, fn(u64) -> EpResult); 4] = [
+        ("combat", eval_combat),
+        ("loot", eval_loot),
+        ("trail", eval_trail),
+        ("perturb", eval_perturb),
+    ];
+    let splits: [(&str, u64, u64); 3] = [
+        ("TRAIN", 1000, 32),
+        ("VAL", 2000, 32),
+        ("BLIND", 9000, 64),
+    ];
+    println!("=== HL Split Generalization Benchmark (policy_bytes={policy_bytes}) ===");
+    let size_pen = (policy_bytes as f32 / 10_000.0) * 0.05;
+    let mut train_mean = 0.0f32;
+    let mut blind_mean = 0.0f32;
+
+    for (sname, base, count) in splits {
+        let (mut pass_tot, mut eps_tot, mut sum_tot) = (0u32, 0u32, 0.0f32);
+        let mut parts = Vec::new();
+        for (name, f) in suites {
+            let (mut pass, mut s_sum) = (0u32, 0.0f32);
+            for i in 0..count {
+                let r = f(base + i);
+                if r.passed { pass += 1; }
+                s_sum += r.score;
+                if verbose && !r.passed {
+                    println!("  [{sname}/{name} seed={}] FAIL ({}) {}", r.seed, r.reason, r.detail);
+                }
+            }
+            pass_tot += pass;
+            eps_tot += count as u32;
+            sum_tot += s_sum;
+            parts.push(format!("{name}={pass}/{count}"));
+        }
+        let mean = sum_tot / eps_tot as f32;
+        let hl = (mean - size_pen).max(0.0);
+        if sname == "TRAIN" { train_mean = mean; }
+        if sname == "BLIND" { blind_mean = mean; }
+        println!(
+            "  {sname:<5}: {pass_tot:>3}/{eps_tot:<3} ({:>5.1}%) | mean={mean:.4} | hl_index={hl:.4} | {}",
+            100.0 * pass_tot as f32 / eps_tot as f32,
+            parts.join(" ")
+        );
+    }
+    let gap = train_mean - blind_mean;
+    println!("----------------------------------------------------------------");
+    println!("GENERALIZATION GAP (TRAIN - BLIND): {gap:+.4}");
+}
+
+/// Sweep adversarial perturbation severity (level 1..=6) to find the minimal failure boundary.
+pub fn run_eval_adversarial(policy_bytes: usize) {
+    println!("=== HL Adversarial Boundary Finder (levels 1..=6, 32 seeds/level | policy_bytes={policy_bytes}) ===");
+    let mut combat_break: Option<(u32, u32, EpResult)> = None;
+    let mut trail_break: Option<(u32, u32, EpResult)> = None;
+
+    for lvl in 1..=6u32 {
+        let (mut c_pass, mut t_pass) = (0u32, 0u32);
+        let mut c_fail: Option<EpResult> = None;
+        let mut t_fail: Option<EpResult> = None;
+        for i in 0..32u64 {
+            let rc = eval_combat_adv(5000 + i, lvl);
+            if rc.passed { c_pass += 1; } else if c_fail.is_none() { c_fail = Some(rc); }
+            let rt = eval_trail_adv(5000 + i, lvl);
+            if rt.passed { t_pass += 1; } else if t_fail.is_none() { t_fail = Some(rt); }
+        }
+        let windup_lo = 220u64.saturating_sub((lvl as u64 - 1) * 22).max(100);
+        let stam0 = (1.0 - (lvl as f32 - 1.0) * 0.14).max(0.20);
+        let glare_pct = (5 + (lvl - 1) * 6).min(38);
+        let map_err_pct = (20 + (lvl - 1) * 10).min(75);
+        println!(
+            "  level={lvl} (windup>={windup_lo}ms stam0={stam0:.2} glare={glare_pct}% map_err={map_err_pct}%) | combat={c_pass:>2}/32 | trail={t_pass:>2}/32"
+        );
+        if combat_break.is_none() {
+            if let Some(f) = c_fail { combat_break = Some((lvl, c_pass, f)); }
+        }
+        if trail_break.is_none() {
+            if let Some(f) = t_fail { trail_break = Some((lvl, t_pass, f)); }
+        }
+    }
+    println!("----------------------------------------------------------------");
+    match combat_break {
+        Some((lvl, pass, f)) => println!(
+            "  COMBAT first breaks at level={lvl} ({pass}/32) — seed={} reason={} ({})",
+            f.seed, f.reason, f.detail
+        ),
+        None => println!("  COMBAT survived all adversarial levels (32/32 at level 6)!"),
+    }
+    match trail_break {
+        Some((lvl, pass, f)) => println!(
+            "  TRAIL  first breaks at level={lvl} ({pass}/32) — seed={} reason={} ({})",
+            f.seed, f.reason, f.detail
+        ),
+        None => println!("  TRAIL  survived all adversarial levels (32/32 at level 6)!"),
+    }
+}
+
+fn eval_combat_adv(seed: u64, level: u32) -> EpResult {
+    let mut rng = Rng::new(seed ^ 0xAD71_0001 ^ (level as u64 * 97));
+    let mut m = Mem::default();
+    let mut hp = 1.0f32;
+    let mut stam = (1.0 - (level as f32 - 1.0) * 0.14).max(0.20);
+    let mut boss = rng.range(0.95, 1.25);
+    let boss_init = boss;
+    let mut focus = 0.0f32;
+    let mut immob_until = 0u64;
+    let mut next_atk = rng.range(700.0, 1800.0) as u64;
+    let mut windup_end = 0u64;
+    let mut combo_left = 0u8;
+    let mut heal_until = 0u64;
+    let mut heals = 0u32;
+    let mut dodges = 0u32;
+    let mut hits_taken = 0u32;
+    let mut false_heals = 0u32;
+    let mut self_swing_until = 0u64;
+    let windup_lo = 220.0 - ((level as f32 - 1.0) * 22.0).min(120.0);
+    let windup_hi = windup_lo + 110.0;
+    let glare_p = (0.05 + (level as f32 - 1.0) * 0.06).min(0.38);
+    let max_combo = if level >= 4 { 2u8 } else { 1u8 };
+
+    const DT: u64 = 17;
+    for tick in 0..2400u64 {
+        let t = tick * DT;
+        stam = (stam + 0.0082).min(1.0);
+        if heal_until > 0 && t >= heal_until { hp = (hp + 0.42).min(1.0); heal_until = 0; }
+        if windup_end == 0 && t >= next_atk && t >= immob_until && boss > 0.0 {
+            windup_end = t + rng.range(windup_lo, windup_hi) as u64;
+            if combo_left == 0 && rng.f32() < 0.45 + 0.05 * level as f32 { combo_left = max_combo; }
+        }
+        let mut threat = if windup_end > 0 { rng.range(0.30, 0.48) } else { rng.range(0.01, 0.08) };
+        if t < self_swing_until { threat = threat.max(rng.range(0.24, 0.31)); }
+        if windup_end > 0 && t >= windup_end {
+            hp = (hp - rng.range(0.20, 0.30)).max(0.0);
+            hits_taken += 1;
+            heal_until = 0;
+            windup_end = 0;
+            next_atk = if combo_left > 0 { combo_left -= 1; t + rng.range(430.0, 620.0) as u64 }
+                else { t + rng.range(1100.0, 2100.0) as u64 };
+        }
+        let glare = rng.f32() < glare_p;
+        let s = State {
+            hp: if glare { 0.0 } else { hp },
+            stamina: stam,
+            focus: (focus as u8).min(3),
+            boss_hp: (boss / boss_init).clamp(0.0, 1.0),
+            threat,
+            world_flow: 0.12,
+            ..Default::default()
+        };
+        match policy::step(s, t, &mut m) {
+            Act::Light if t >= heal_until && stam > 0.10 => {
+                stam = (stam - 0.08).max(0.0); boss = (boss - 0.032).max(0.0);
+                focus = (focus + 0.34).min(3.0); self_swing_until = t + 260;
+            }
+            Act::Heavy if t >= heal_until && stam > 0.15 => {
+                stam = (stam - 0.16).max(0.0);
+                boss = (boss - 0.055 * (1.0 + 0.45 * focus.floor())).max(0.0);
+                focus = 0.0; self_swing_until = t + 450;
+            }
+            Act::Dodge if stam > 0.12 => {
+                stam = (stam - 0.14).max(0.0); dodges += 1; heal_until = 0;
+                if windup_end > 0 {
+                    windup_end = 0; focus = (focus + 0.55).min(3.0);
+                    next_atk = if combo_left > 0 { combo_left -= 1; t + rng.range(480.0, 660.0) as u64 }
+                        else { t + rng.range(1100.0, 2100.0) as u64 };
+                }
+            }
+            Act::Cloud => { windup_end = 0; next_atk = t + 1800; }
+            Act::Heal => { if glare { false_heals += 1; } else if heals < 5 { heals += 1; heal_until = t + 820; } }
+            Act::Immob => { immob_until = t + 3200; windup_end = 0; }
+            _ => {}
+        }
+        if hp <= 0.01 {
+            return EpResult { seed, passed: false, score: 0.0, reason: "died",
+                detail: format!("boss_left={:.2} hits={hits_taken} dodges={dodges} heals={heals}", boss / boss_init) };
+        }
+        if boss <= 0.01 {
+            let passed = hp > 0.05 && false_heals == 0;
+            return EpResult { seed, passed, score: if passed { 1.0 } else { 0.5 },
+                reason: if false_heals > 0 { "false_heal" } else { "ok" },
+                detail: format!("hp={hp:.2} hits={hits_taken} false_heals={false_heals}") };
+        }
+    }
+    EpResult { seed, passed: false, score: 0.0, reason: "timeout",
+        detail: format!("boss_left={:.2} hp={hp:.2}", boss / boss_init) }
+}
+
+fn eval_trail_adv(seed: u64, level: u32) -> EpResult {
+    let mut rng = Rng::new(seed ^ 0xAD71_7A11 ^ (level as u64 * 131));
+    let mut m = Mem::default();
+    let mut seg_dir = [0i32; 5];
+    let mut seg_obs = [0u8; 5];
+    let mut seg_len = [0.0f32; 5];
+    for i in 0..5 {
+        seg_dir[i] = if i == 0 { 0 } else { (seg_dir[i - 1] + 1 + rng.usize(3) as i32) % 4 };
+        seg_obs[i] = if i == 0 { 1 } else { rng.usize(4) as u8 };
+        seg_len[i] = rng.range(5.0, 8.0);
+    }
+    let (mut seg, mut seg_prog, mut total_prog, mut heading, mut obs_cleared) = (0usize, 0.0f32, 0.0f32, 0i32, false);
+    let (mut hp, mut stam) = (1.0f32, (1.0 - (level as f32 - 1.0) * 0.14).max(0.20));
+    let (mut map_open, mut map_open_at, mut map_close_at, mut map_centered, mut false_heals) = (false, 0u64, 0u64, false, 0u32);
+    let ambush_at = rng.range(3500.0, 12000.0) as u64;
+    let (mut ambush_windup, mut enemy_hp) = (0u64, 0.35 + 0.06 * level as f32);
+    let map_err_p = (0.20 + (level as f32 - 1.0) * 0.10).min(0.75);
+    let glare_p = (0.05 + (level as f32 - 1.0) * 0.06).min(0.38);
+
+    const DT: u64 = 17;
+    for tick in 0..2100u64 {
+        let t = tick * DT;
+        stam = (stam + 0.0085).min(1.0);
+        if map_open_at > 0 && t >= map_open_at { map_open = true; map_open_at = 0; map_centered = false; }
+        if map_close_at > 0 && t >= map_close_at { map_open = false; map_close_at = 0; map_centered = false; }
+        let mut threat = 0.02;
+        if t >= ambush_at && enemy_hp > 0.0 {
+            if ambush_windup == 0 { ambush_windup = t + 300; }
+            threat = 0.38;
+            if t >= ambush_windup { hp = (hp - 0.24).max(0.0); ambush_windup = t + 1200; }
+        }
+        let want = seg_dir[seg];
+        let obs = if obs_cleared { 0 } else { seg_obs[seg] };
+        let blocked = heading != want || obs != 0;
+        let diff = (want - heading).rem_euclid(4);
+        let trail_dir = if !blocked { 0 } else if diff == 1 { 1 } else if diff == 3 { -1 } else if obs == 1 { 1 } else { -1 };
+        let mut map_turn = diff as u8;
+        if map_centered && rng.f32() < map_err_p {
+            map_turn = ((map_turn as i32 + if rng.f32() < 0.5 { 1 } else { -1 }).rem_euclid(4)) as u8;
+        }
+        let flow = (if blocked { 0.04 } else { 0.25 } + rng.range(-0.05, 0.05)).max(0.0);
+        let glare = rng.f32() < glare_p;
+        let s = State {
+            hp: if glare || map_open { 0.0 } else { hp },
+            stamina: stam,
+            boss_hp: if t >= ambush_at && enemy_hp > 0.0 { enemy_hp } else { 0.0 },
+            threat: if map_open { 0.0 } else { threat },
+            trail_dir,
+            world_flow: if map_open { 0.0 } else { flow },
+            map_open,
+            map_turn: if map_centered { map_turn } else { 0 },
+            ..Default::default()
+        };
+        match policy::step(s, t, &mut m) {
+            Act::Map if !map_open && map_open_at == 0 => { map_open_at = t + 1850; }
+            Act::Lock if map_open => { map_centered = true; }
+            Act::Heavy if map_open => { map_close_at = t + 1050; }
+            Act::Sweep if !map_open => { heading = (heading + 1) % 4; if obs == 3 { obs_cleared = true; } }
+            Act::Right | Act::Left if !map_open => {
+                if obs == 1 { obs_cleared = true; } else if obs != 2 && heading != want { heading = (heading + 1) % 4; }
+            }
+            Act::Jump if !map_open => { if obs == 2 { obs_cleared = true; } }
+            Act::Sprint | Act::Fwd if !map_open && !blocked => {
+                if obs == 0 {
+                    seg_prog += 1.45; total_prog += 1.45;
+                    if seg_prog >= seg_len[seg] { seg_prog = 0.0; obs_cleared = false; seg += 1; if seg >= 5 { break; } }
+                }
+            }
+            Act::Dodge if stam > 0.12 => { stam = (stam - 0.14).max(0.0); if ambush_windup > 0 { ambush_windup = t + 1200; } }
+            Act::Light | Act::Heavy if !map_open && enemy_hp > 0.0 && t >= ambush_at => {
+                enemy_hp = (enemy_hp - 0.08).max(0.0); if enemy_hp <= 0.0 { ambush_windup = 0; }
+            }
+            Act::Heal => { if glare || map_open { false_heals += 1; } else { hp = (hp + 0.40).min(1.0); } }
+            _ => {}
+        }
+        if hp <= 0.01 { break; }
+    }
+    let goal = 16.0;
+    let passed = total_prog >= goal && hp > 0.05 && false_heals == 0;
+    EpResult {
+        seed, passed, score: if passed { 1.0 } else { 0.0 },
+        reason: if passed { "ok" } else if hp <= 0.05 { "died" } else if false_heals > 0 { "false_heal" } else { "stuck" },
+        detail: format!("prog={total_prog:.1}/{goal:.0} seg={seg}/5 hp={hp:.2} false_heals={false_heals}"),
+    }
+}
+
 /// Suite 1: Randomized boss fight (combos, telegraph jitter, self-swing noise, heal-interrupts, glare dropouts).
 fn eval_combat(seed: u64) -> EpResult {
     let mut rng = Rng::new(seed ^ 0xC0B4_7001);
