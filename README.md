@@ -2,13 +2,13 @@
 
 > **Work in progress.** A live, pure-Rust **Heuristic Learning (HL)** bot with **zero neural networks**, **zero runtime LLM tokens**, and **zero external crate dependencies** (`Cargo.toml` uses only `std` + direct OS FFI).
 
-Current reflex policy size (`src/policy.rs`): **`4,904 bytes`** (still under 5 KB after **27 live HL iterations**!).
+Current reflex policy size (`src/policy.rs`): **`4,994 bytes`** (still under 5 KB after **137 HL iterations / 220 live episodes**!).
 
 ---
 
 ## Why This Exists
 
-Inspired by Jiayi Weng's (`@Trinkle23897`) **Heuristic Learning** (*"Beating Neural Nets with Code"*), Jiahui Lei's (`@JiahuiLei1998`) real-world [`Heuristic-Mimic`](https://github.com/JiahuiLei/Heuristic-Mimic), and [`sqc-cyh/SwiftVO`](https://github.com/sqc-cyh/SwiftVO): instead of training a neural network on pixels, a coding agent runs a closed feedback loop directly in **program space** — observing live combat/navigation trajectories (`run.csv`), diagnosing real failures, and iteratively editing a tiny deterministic policy (`src/policy.rs`).
+Inspired by Jiayi Weng's (`@Trinkle23897`) **Heuristic Learning** (*"Beating Neural Nets with Code"*), Jiahui Lei's (`@JiahuiLei1998`) real-world [`Heuristic-Mimic`](https://github.com/JiahuiLei/Heuristic-Mimic), [`sqc-cyh/SwiftVO`](https://github.com/sqc-cyh/SwiftVO), and Miles Cranmer's (`@MilesCranmer`) 154-byte zero-NN spectral vision classifier: instead of training a neural network on pixels, a coding agent runs a closed feedback loop directly in **program space** — observing live combat/navigation trajectories (`run.csv`), diagnosing real failures, and iteratively editing a tiny deterministic policy (`src/policy.rs`).
 
 > *"Seen this way, a reflex might just be a cache for intelligence."*
 
@@ -18,7 +18,7 @@ Inspired by Jiayi Weng's (`@Trinkle23897`) **Heuristic Learning** (*"Beating Neu
 
 | File | Role |
 |---|---|
-| `src/policy.rs` | **The evolvable reflex program** (`step(obs, t_ms, mem) -> Act`, **`4,904 B`**). Byte count is compiled in via `include_bytes!` and printed on every run. |
+| `src/policy.rs` | **The evolvable reflex program** (`step(obs, t_ms, mem) -> Act`, **`4,994 B`**). Byte count is compiled in via `include_bytes!` and printed on every run. |
 | `src/vision.rs` | Zero-allocation `640×360` BGRA perception: `hud_ok` (sunlit-rock tolerant), HP white/red-low, Stamina, blue Mana probe (`no_mana`), calibrated Focus pips, floating crimson enemy HP bars, elevated `top_lock` break, SwiftVO green-channel upper/lower strip optical flow, `[E]` prompt, loot dot, 3-lane trail compass, and 3-scan debounced Journeyer's Chart 8-ray scan. |
 | `src/io.rs` | Native Linux `uinput` + `--stdin` PipeWire backend (`Act::Back`, continuous non-blocking `Shift+W` sprint), Win32 FFI, and synthetic `SimBackend` for `--dry-run`. |
 | `src/main.rs` | Fixed-rate loop, `p50/p99/max` latency ring buffer, stale-frame guard, `--delay`, `--dump-frame`, `--trace`, and `--eval` entrypoint. |
@@ -114,10 +114,22 @@ Our current workaround in progress is **macro navigation via the in-game map (Jo
 
 ---
 
+## Part 4 — Timestamped Field Update (`2027-01-01 03:15 PST`, HL #137 / ep220)
+
+- **Scale & reliability:** **137 HL iterations**, **220 live episodes**, **81/81 unit tests passing (0 warnings)**, **128/128 (100.0%)** on the offline HL Arena (`hl_index=0.9545+`), and `src/policy.rs` still squeezed under 5 KB at **`4,994 bytes`**.
+- **Live gameplay highlights (`ep215–ep220`):**
+  - **36,000 consecutive ticks with 0 deaths** across `ep215–ep219`, autonomously navigating from Crouching Tiger Temple cliff into Sandgate Village.
+  - **Combat upgrades:** `320 ms` dodge cooldown for fast combo follow-ups (`#132`), Cloud Step cast before Heal when Immobilize is on cooldown (`#137`), gourd-sip tracking, and HP stability filtering.
+  - **Shrine & loot upgrades:** Gourd-empty periodic Journeyer's Chart shrine seeking (`36 px` close off-road shrine fallback, `#135`), HUD-gated loot-dot scan (`#133`), `450 ms` dot-aim settle (`#136`), and left-border `[E]` prompt guard (`#134`).
+- **Next frontier — Micro Visual Categorization (Zero-NN):** Hand-tuned RGB rules in `src/vision.rs` have grown to **~840 lines** fighting sunlit fence slits, rocks, and glints one patch at a time. Next step: a **Cranmer-style micro visual categorizer** ($S = X \cdot \nabla\nabla X \to$ low-frequency 2D cosine/DCT basis $\to$ closed-form ridge weights `W @ f`, quantized to a few hundred bytes, running in `<10 µs` in pure Rust) — see `docs/MICRO_VISION_DESIGN.md` and `scripts/fit_micro_vis.py`.
+
+---
+
 ## References & Credits
 
 - **Heuristic Learning paradigm:** Jiayi Weng (`@Trinkle23897`) — [*Beating Neural Nets with Code*](https://trinkle23897.github.io/beating-neural-nets/)
 - **Real-world HL runtime patterns:** Jiahui Lei (`@JiahuiLei1998`) — [`JiahuiLei/Heuristic-Mimic`](https://github.com/JiahuiLei/Heuristic-Mimic)
 - **Monocular visual odometry (green-channel upper/lower strip flow):** [`sqc-cyh/SwiftVO`](https://github.com/sqc-cyh/SwiftVO)
 - **Navigation & retreat heuristics:** [`koriyoshi2041/heuristic-learning-experiments`](https://github.com/koriyoshi2041/heuristic-learning-experiments)
-- **Original contribution here:** Pure-Rust, zero-dependency, zero-NN live screen-capture & input bot (`640×360` PipeWire/`uinput` + Win32) combining SwiftVO-style optical flow, combat reflexes, loot grabbing, 3-lane trail steering, and Journeyer's Chart 8-ray navigation in **`4,904 B`** of `policy.rs`.
+- **Micro zero-NN spectral vision (`X * ∇∇X` + cosine basis + linear weights):** Miles Cranmer (`@MilesCranmer`, 154-byte MNIST classifier)
+- **Original contribution here:** Pure-Rust, zero-dependency, zero-NN live screen-capture & input bot (`640×360` PipeWire/`uinput` + Win32) combining SwiftVO-style optical flow, combat reflexes, loot grabbing, 3-lane trail steering, and Journeyer's Chart 8-ray navigation in **`4,994 B`** of `policy.rs`.
